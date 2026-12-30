@@ -2,7 +2,7 @@
 id: "0003"
 title: Gemini TTS, block units and streamed playback
 description: Replaces Inworld with Gemini 3.8 Flash-Lite TTS on Vertex AI (service account file), reads a paragraph or list item per request instead of a sentence, plays audio while it streams through a 127.0.0.1 server, adds an editable style, and bills spend in tokens.
-status: proposed
+status: implemented
 date: 2026-12-30
 supersedes: none
 code:
@@ -81,11 +81,11 @@ Made by the owner on 30 Dec 2026, in the session that ran the measurements above
 - `POST https://{host}/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent?alt=sse`, where `host` is `aiplatform.googleapis.com` for `global` and `aiplatform.{location}.rep.googleapis.com` for `eu` and `us`. Body: the unit's spoken text as the only part, the style as `speechMetadata.style` when not empty, `responseModalities: ["AUDIO"]` and the voice as `prebuiltVoiceConfig.voiceName`. No language code: the model detects the language.
 - Audio arrives as 16-bit mono PCM at 24 kHz (`audio/l16`); a part that is a WAV has its header removed.
 - Authentication: a JWT signed with the service account's private key (RS256, `node:crypto`) exchanged at `https://oauth2.googleapis.com/token` for an access token with the `cloud-platform` scope, kept until a minute before it expires and requested again after a 401. The project comes from the file. The token endpoint is fixed: the file's `token_uri` is not followed.
-- A 429 or 5xx before any audio is retried after 1, 2 and 4 s; then the request fails. A failure after audio has started is not retried: what played stays played, nothing is cached and the error is shown.
+- A 429, a 5xx, a network failure, a request unanswered after 20 s or a stream silent for 30 s, before any audio, is retried after 1, 2 and 4 s; then the request fails. A failure after audio has started is not retried: what played stays played, nothing is cached and the error is shown.
 - Settings: `markdownReader.serviceAccountFile` (path, `~` expanded), `markdownReader.location` (`global`, `eu`, `us`; default `global`), `markdownReader.model` (`gemini-3.8-flash-lite-tts` default, `gemini-3.8-flash-tts`), `markdownReader.style`, `markdownReader.concurrency` (default 2), `markdownReader.pricePerMillionTokens`.
 - **Markdown Reader: Choose Service Account File** opens a file picker and writes the setting. A missing or unreadable file, or a file that is not a service account key, is reported with that button, before any request.
 - 401 or 403 from Vertex is shown with the HTTP status and stops playback; it is not retried. Messages never contain the token, the key or document text.
-- The service account file is read in the local UI extension host, so its path is a path on the client computer, also in Remote SSH windows.
+- The service account file is read in the local UI extension host, so its path is a path on the client computer, also in Remote SSH windows: the picker opens on this computer and refuses a remote file.
 
 ### Voices, language, style
 
@@ -109,19 +109,19 @@ Made by the owner on 30 Dec 2026, in the session that ran the measurements above
 
 ## Deliverables
 
-- [ ] D1. Block units: paragraphs and list items as one unit, split above 1,000 characters between sentences; block highlight and click; tests on the chunking.
-- [ ] D2. Vertex client: service account token, streaming request with style and retries, PCM extraction, token usage; tests with a fake `fetch`.
-- [ ] D3. Streaming synthesizer and the 127.0.0.1 audio server: shared streams, WAV cache, playable-on-first-chunk scheduling; tests.
-- [ ] D4. Panel: Gemini voices, model selector, Style section; settings, the service account command, token spend; Inworld removed.
+- [x] D1. Block units: paragraphs and list items as one unit, split above 1,000 characters between sentences; block highlight and click; tests on the chunking.
+- [x] D2. Vertex client: service account token, streaming request with style and retries, PCM extraction, token usage; tests with a fake `fetch`.
+- [x] D3. Streaming synthesizer and the 127.0.0.1 audio server: shared streams, WAV cache, playable-on-first-chunk scheduling; tests.
+- [x] D4. Panel: Gemini voices, model selector, Style section; settings, the service account command, token spend; Inworld removed.
 
 ## Acceptance checks
 
-- [ ] `npm run check` passes. Catches type, lint, format and test failures.
-- [ ] A paragraph of three sentences becomes one unit and one span; a 2,500-character paragraph becomes three units that break only between sentences. Catches sentence-level units surviving and mid-sentence splits.
-- [ ] A fake stream that sends audio in three events is served to an HTTP client before the third event arrives, and the cached WAV has the three chunks after a correct header. Catches playback that waits for the whole file and truncated cache entries.
-- [ ] A stream that fails after its first chunk leaves no cache file. Catches cached partial audio.
-- [ ] The token request signs with the file's key and goes to the fixed token URL; the access token is reused until near expiry and requested again after a 401. Catches token per request and tokens sent elsewhere.
-- [ ] Synthesis telemetry and errors contain no document text, token or key. Catches leaks into local files and notifications.
+- [x] `npm run check` passes. Catches type, lint, format and test failures.
+- [x] A paragraph of three sentences becomes one unit and one span; a 2,500-character paragraph becomes three units that break only between sentences. Catches sentence-level units surviving and mid-sentence splits.
+- [x] A fake stream that sends audio in three events is served to an HTTP client before the third event arrives, and the cached WAV has the three chunks after a correct header. Catches playback that waits for the whole file and truncated cache entries.
+- [x] A stream that fails after its first chunk leaves no cache file. Catches cached partial audio.
+- [x] The token request signs with the file's key and goes to the fixed token URL; the access token is reused until near expiry and requested again after a 401. Catches token per request and tokens sent elsewhere.
+- [x] Synthesis telemetry and errors contain no document text, token or key. Catches leaks into local files and notifications.
 - [ ] Owner: clicking a paragraph of `docs/02-prodotto.md` starts sound within about 1.5 s and the whole section reads through at 1.5× without stalls. Catches a player that does not stream in VS Code.
 
 ## Open questions

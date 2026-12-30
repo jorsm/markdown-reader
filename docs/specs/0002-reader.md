@@ -14,6 +14,8 @@ code:
 
 # 0002 — Reader
 
+> Spec [0003](0003-gemini-tts.md) replaces the TTS engine (Inworld becomes Gemini 3.8 Flash-Lite TTS on Vertex AI), the unit of synthesis (a paragraph or list item instead of a sentence), synthesis context, voices, the API key, the audio format and playback of audio still streaming, spend in characters, and the concurrency default. Everything else here still applies.
+
 ## Goal
 
 Open any Markdown file in a reading panel next to the editor, click a sentence, and hear the document read aloud from there, verbatim, in a steady audiobook voice, with the current sentence highlighted. Speed goes up to 2.5× without stalls, and one key jumps to the source line to edit it. The point is to re-read long specs fast and stop exactly where something needs changing.

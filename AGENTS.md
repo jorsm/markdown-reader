@@ -4,7 +4,7 @@ Instructions for coding agents (Claude Code first; Codex and VS Code Copilot cha
 
 ## What this is
 
-A VS Code extension ("Markdown Reader") for listening to a Markdown file while following it with the eyes: click a sentence and it is read aloud from there, highlighted as it goes, so long specs can be re-read fast and edited where needed. Speech comes from Inworld TTS; spec 0002 governs the reader. The current code is a draft that validates the idea; its deliverables are rebuilt one PR at a time.
+A VS Code extension ("Markdown Reader") for listening to a Markdown file while following it with the eyes: click a paragraph and it is read aloud from there, highlighted as it goes, so long specs can be re-read fast and edited where needed. Speech comes from Gemini TTS on Vertex AI; spec 0002 governs the reader and spec 0003 its engine, units and streamed playback. The current code is a draft that validates the idea; its deliverables are rebuilt one PR at a time.
 
 The desktop extension runs in the local UI extension host, also in Remote SSH windows: ffplay, synthesis and storage belong to the client. Read workspace documents through VS Code APIs and preserve their URIs; a remote document's `fsPath` is not a local path.
 
@@ -18,13 +18,13 @@ Don't create new Markdown outside `docs/specs/`, `.claude/skills/`, `AGENTS.md`,
 
 ## Map
 
-- `src/extension.ts` — activation, commands, the Inworld key in `SecretStorage`
+- `src/extension.ts` — activation, commands, the service account file setting and its access tokens
 - `src/text/units.ts` — Markdown to speech units (sentences, headings, table rows), spoken text rules, synthesis context
-- `src/tts/InworldClient.ts` — Inworld REST calls (synthesis, voices)
-- `src/reader/` — `ReaderPanel` (webview, language and voice choice, playback sequence), `NativePlayer` (ffplay playback from the extension host), `Synthesizer` (audio cache, spend), `Scheduler` (lookahead and concurrency)
+- `src/tts/VertexClient.ts` — Vertex AI calls: service account token, streamed Gemini TTS, voices are a fixed list in `ReaderPanel`
+- `src/reader/` — `ReaderPanel` (webview, language and voice choice, playback sequence), `NativePlayer` (ffplay playback from the extension host), `Synthesizer` (streams, WAV cache, spend), `AudioServer` (serves audio on 127.0.0.1 to both players while it streams), `Scheduler` (lookahead and concurrency)
 - `src/telemetry/Telemetry.ts` — local JSONL events and the spend ledger
 - `media/` — the panel's player script and styles
-- `test/` — Node test runner suites, named `<name>.test.js`; they import compiled `out/*.js` and use a fake `fetch` for Inworld; `test/readerPanel.test.js` fakes the `vscode` module for code that imports it
+- `test/` — Node test runner suites, named `<name>.test.js`; they import compiled `out/*.js` and use a fake `fetch` for Google from `test/fakeVertex.js`; `test/readerPanel.test.js` fakes the `vscode` module for code that imports it
 - `scripts/` — manual tools, not run by `npm test`
 - `docs/specs/` — specs and their index
 - `.claude/` — Claude Code Stop hook and project skills (`prepare-pr`, `align-agents-md`)
@@ -61,7 +61,7 @@ Run `npm run check` before you say a change is done, and report which commands y
 
 - Repo text (specs, commits, review texts) will be public once published: no credentials, private identifiers or personal remarks.
 - Logs and telemetry carry metadata (counts, sizes, durations, statuses, ids, document paths), never document text, credentials or tokens. `test/synthesizer.test.js` checks it.
-- The Inworld key stays in the extension host and `SecretStorage`: never in settings, files, logs or messages to the webview.
+- The service account key and its access tokens stay in the extension host: settings hold only the key file's path, and the key and tokens never reach logs, telemetry, errors or messages to the webview (spec 0003).
 
 ## Writing tests
 

@@ -101,4 +101,16 @@ function fakeGoogle(tts = () => completeStream()) {
     return { calls, fetchImpl, ttsCalls: () => calls.filter((c) => c.kind === "tts"), tokenCalls: () => calls.filter((c) => c.kind === "token") };
 }
 
-module.exports = { TOKEN_URL, serviceAccountFile, signedByAccount, sseStream, completeStream, fakeGoogle };
+/** A Vertex client of the test account talking to `google`, retrying at once; `timing` overrides the waits. */
+async function vertexClient(google, { location = "global", ...timing } = {}) {
+    const { AccessToken, VertexClient, readServiceAccount } = require("../out/tts/VertexClient.js");
+    const tokens = new AccessToken(await readServiceAccount(serviceAccountFile()), google.fetchImpl);
+    return new VertexClient(
+        async () => tokens,
+        () => location,
+        google.fetchImpl,
+        { wait: async () => undefined, ...timing },
+    );
+}
+
+module.exports = { TOKEN_URL, serviceAccountFile, signedByAccount, sseStream, completeStream, fakeGoogle, vertexClient };

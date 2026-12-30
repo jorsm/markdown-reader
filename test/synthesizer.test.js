@@ -4,11 +4,10 @@ const { mkdtempSync, readdirSync, readFileSync, statSync } = require("node:fs");
 const { join } = require("node:path");
 const { tmpdir } = require("node:os");
 const { Telemetry } = require("../out/telemetry/Telemetry.js");
-const { AccessToken, VertexClient, readServiceAccount } = require("../out/tts/VertexClient.js");
 const { Synthesizer, cacheKey } = require("../out/reader/Synthesizer.js");
 const { AudioServer } = require("../out/reader/AudioServer.js");
 const { renderDocument } = require("../out/text/units.js");
-const { serviceAccountFile, sseStream, fakeGoogle } = require("./fakeVertex.js");
+const { sseStream, fakeGoogle, vertexClient } = require("./fakeVertex.js");
 
 const MARKER = "zebra-marker-7f3a";
 const PRICES = { "gemini-3.8-flash-lite-tts": { input: 1, output: 12 } };
@@ -16,13 +15,7 @@ const PRICES = { "gemini-3.8-flash-lite-tts": { input: 1, output: 12 } };
 async function setup(tts) {
     const dir = mkdtempSync(join(tmpdir(), "markdown-reader-"));
     const google = fakeGoogle(tts);
-    const tokens = new AccessToken(await readServiceAccount(serviceAccountFile()), google.fetchImpl);
-    const client = new VertexClient(
-        async () => tokens,
-        () => "global",
-        google.fetchImpl,
-        async () => undefined,
-    );
+    const client = await vertexClient(google);
     const telemetry = new Telemetry(dir);
     const synthesizer = new Synthesizer(join(dir, "audio"), client, telemetry, () => PRICES);
     const job = { text: `This paragraph carries ${MARKER}.`, voice: "Algieba", model: "gemini-3.8-flash-lite-tts", style: "Calm.", language: "en", doc: "docs/specs/x.md" };
@@ -237,7 +230,7 @@ test("synthesis error messages in telemetry are limited to the first 50 characte
     assert.equal(telemetry.monthSpend().requests, 0);
 });
 
-test("the audio server streams a unit to a client before its stream ends, then serves the cached WAV", async () => {
+test("the audio server hands each of three chunks to a client before the next arrives, then serves the cached WAV with all three", async () => {
     const { synthesizer, streams, job } = stubbed();
     const server = await AudioServer.start((key) => synthesizer.source(key));
     try {
@@ -258,6 +251,13 @@ test("the audio server streams a unit to a client before its stream ends, then s
         }
         assert.equal(received.readUInt32LE(4), 0xffffffff, "a live unit is a WAV of unknown length");
         streams[0].audio(Buffer.alloc(480, 2));
+        while (received.length < 44 + 960) {
+            received = Buffer.concat([
+                received,
+                Buffer.from((await reader.read()).value),
+            ]);
+        }
+        streams[0].audio(Buffer.alloc(480, 3));
         streams[0].finish();
         for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
             received = Buffer.concat([
@@ -265,16 +265,18 @@ test("the audio server streams a unit to a client before its stream ends, then s
                 Buffer.from(chunk.value),
             ]);
         }
-        assert.deepEqual(
-            received.subarray(44),
-            Buffer.concat([
-                Buffer.alloc(480, 1),
-                Buffer.alloc(480, 2),
-            ]),
-        );
+        const audio = Buffer.concat([
+            Buffer.alloc(480, 1),
+            Buffer.alloc(480, 2),
+            Buffer.alloc(480, 3),
+        ]);
+        assert.deepEqual(received.subarray(44), audio);
         await done;
         const cached = Buffer.from(await (await fetch(server.url(key))).arrayBuffer());
-        assert.equal(cached.readUInt32LE(40), 960);
+        assert.equal(cached.subarray(0, 4).toString(), "RIFF");
+        assert.equal(cached.readUInt32LE(4), 36 + audio.length);
+        assert.equal(cached.readUInt32LE(40), audio.length);
+        assert.deepEqual(cached.subarray(44), audio);
     } finally {
         server.dispose();
     }

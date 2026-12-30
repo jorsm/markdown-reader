@@ -4,7 +4,8 @@ import { access, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { costUsd, type Telemetry, type TokenPrice } from "../telemetry/Telemetry";
 import { shortHash } from "../text/units";
-import { wavHeader, type SynthRequest, type VertexClient } from "../tts/VertexClient";
+import type { SynthRequest, VertexClient } from "../tts/VertexClient";
+import { LiveAudio } from "./audio";
 
 /** Bumped when the text rules change what is spoken, so old audio is not reused. */
 export const PROCESSOR_ID = "rules-3";
@@ -28,55 +29,8 @@ export interface Playable {
 /** Where to read a unit's audio from: the cached WAV, or the stream still arriving. */
 export type AudioSource = { file: string } | { live: LiveAudio };
 
-/** A stream's audio so far, and its future chunks for whoever subscribes. Held in memory until the stream ends. */
-export class LiveAudio {
-    private readonly chunks: Buffer[] = [];
-    private readonly listeners = new Set<(event: LiveEvent) => void>();
-    private ended: LiveEvent | undefined;
-
-    /** Known from the first chunk; servers read it only once the stream has started. */
-    sampleRate = 24_000;
-
-    /** Every chunk so far, then each new one, then the end or failure. Returns an unsubscribe function. */
-    subscribe(listener: (event: LiveEvent) => void): () => void {
-        for (const chunk of this.chunks) {
-            listener({ type: "audio", pcm: chunk });
-        }
-        if (this.ended) {
-            listener(this.ended);
-            return () => undefined;
-        }
-        this.listeners.add(listener);
-        return () => this.listeners.delete(listener);
-    }
-
-    /** All the PCM received so far. */
-    pcm(): Buffer {
-        return Buffer.concat(this.chunks);
-    }
-
-    /** Adds a chunk from the engine and hands it to every subscriber. */
-    push(pcm: Buffer, sampleRate: number): void {
-        this.sampleRate = sampleRate;
-        this.chunks.push(pcm);
-        this.listeners.forEach((listener) => listener({ type: "audio", pcm }));
-    }
-
-    /** Marks the stream finished, or failed with `error`, and tells the subscribers. */
-    end(error?: unknown): void {
-        this.ended = error === undefined ? { type: "end" } : { type: "error", error };
-        this.listeners.forEach((listener) => listener(this.ended!));
-        this.listeners.clear();
-    }
-}
-
-/** What a {@link LiveAudio} subscriber hears. */
-export type LiveEvent = { type: "audio"; pcm: Buffer } | { type: "end" } | { type: "error"; error: unknown };
-
 interface InFlight {
     live: LiveAudio;
-    /** Resolves on the first audio chunk. */
-    started: Promise<void>;
     done: Promise<void>;
     controller: AbortController;
     users: number;
@@ -152,52 +106,40 @@ export class Synthesizer {
     async prepare(job: SynthJob, signal?: AbortSignal): Promise<Playable> {
         signal?.throwIfAborted();
         const key = cacheKey(job);
-        let entry = this.inFlight.get(key);
-        if (!entry && (await exists(this.file(key)))) {
+        if (!this.inFlight.has(key) && (await exists(this.file(key)))) {
             this.telemetry.record({ ...this.event(job), cacheHit: true });
             return { key, done: Promise.resolve() };
         }
         signal?.throwIfAborted();
-        entry ??= this.inFlight.get(key);
-        if (entry) {
+        const shared = this.inFlight.get(key);
+        if (shared) {
             this.telemetry.record({ ...this.event(job), cacheHit: true });
-        } else {
-            entry = this.start(job, key);
         }
-        const current = entry;
-        current.users++;
+        const entry = shared ?? this.start(job, key);
+        entry.users++;
         const leave = () => {
-            if (--current.users === 0) {
-                current.controller.abort();
+            if (--entry.users === 0) {
+                entry.controller.abort();
             }
         };
         signal?.addEventListener("abort", leave, { once: true });
         // eslint-disable-next-line no-restricted-syntax -- only detaches the listener; the failure reaches callers through `done`.
-        void current.done.catch(() => {}).finally(() => signal?.removeEventListener("abort", leave));
-        await abortable(current.started, signal);
-        return { key, done: current.done };
+        void entry.done.catch(() => {}).finally(() => signal?.removeEventListener("abort", leave));
+        await abortable(entry.live.started, signal);
+        return { key, done: entry.done };
     }
 
     private start(job: SynthJob, key: string): InFlight {
         const controller = new AbortController();
         const live = new LiveAudio();
-        let markStarted!: () => void;
-        let failStart!: (error: unknown) => void;
-        const started = new Promise<void>((resolve, reject) => {
-            markStarted = resolve;
-            failStart = reject;
-        });
-        // eslint-disable-next-line no-restricted-syntax -- a stream nobody waits on any more may fail to start; `done` reports it.
-        started.catch(() => {});
-        const entry: InFlight = { live, started, controller, users: 0, done: Promise.resolve() };
-        entry.done = this.run(job, key, live, controller.signal, markStarted).then(
+        const entry: InFlight = { live, controller, users: 0, done: Promise.resolve() };
+        entry.done = this.run(job, key, live, controller.signal).then(
             () => {
                 live.end();
                 this.inFlight.delete(key);
             },
             (error: unknown) => {
                 live.end(error);
-                failStart(error);
                 this.inFlight.delete(key);
                 throw error;
             },
@@ -208,29 +150,15 @@ export class Synthesizer {
         return entry;
     }
 
-    private async run(job: SynthJob, key: string, live: LiveAudio, signal: AbortSignal, started: () => void): Promise<void> {
+    private async run(job: SynthJob, key: string, live: LiveAudio, signal: AbortSignal): Promise<void> {
         const base = this.event(job);
         try {
-            const result = await this.client.stream(
-                job,
-                (pcm, sampleRate) => {
-                    live.push(pcm, sampleRate);
-                    started();
-                },
-                signal,
-            );
+            const result = await this.client.stream(job, (pcm, sampleRate) => live.push(pcm, sampleRate), signal);
             // Write then rename: an interrupted write never leaves a truncated file at the cache key.
-            const pcm = live.pcm();
             const file = this.file(key);
             const partial = `${file}.${randomUUID()}.part`;
             try {
-                await writeFile(
-                    partial,
-                    Buffer.concat([
-                        wavHeader(result.sampleRate, pcm.length),
-                        pcm,
-                    ]),
-                );
+                await writeFile(partial, live.wav());
                 await rename(partial, file);
             } finally {
                 await rm(partial, { force: true });
@@ -278,7 +206,7 @@ export function errorMessage(error: unknown): string {
 }
 
 /** True if `file` exists; a cached file can disappear when the cache is cleared, from any window. */
-export async function exists(file: string): Promise<boolean> {
+async function exists(file: string): Promise<boolean> {
     try {
         await access(file);
         return true;

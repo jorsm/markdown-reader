@@ -125,10 +125,10 @@ export class Scheduler<T extends Prepared> {
     }
 }
 
-function newEntry<T>(): Entry<T & Prepared> {
-    let resolve!: (value: T & Prepared) => void;
+function newEntry<T extends Prepared>(): Entry<T> {
+    let resolve!: (value: T) => void;
     let reject!: (error: unknown) => void;
-    const promise = new Promise<T & Prepared>((res, rej) => {
+    const promise = new Promise<T>((res, rej) => {
         resolve = res;
         reject = rej;
     });

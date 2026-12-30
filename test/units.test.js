@@ -236,9 +236,10 @@ test("a paragraph and a list item are one unit and one span each, so the engine 
 test("a paragraph longer than the block limit is split only between sentences, each part within the limit", () => {
     const sentence = (n) => `Sentence ${n} ${"word ".repeat(40).trim()}.`;
     const text = Array.from({ length: 12 }, (_, i) => sentence(i + 1)).join(" ");
-    assert.ok(text.length > 2 * MAX_BLOCK_CHARS);
+    assert.ok(text.length > 2.5 * MAX_BLOCK_CHARS);
     const { units } = renderDocument(text, "en");
-    assert.ok(units.length >= 3);
+    // Four of these sentences fit in the limit, five do not: 12 sentences make three parts.
+    assert.equal(units.length, 3);
     for (const unit of units) {
         assert.ok(unit.spoken.length <= MAX_BLOCK_CHARS, `a part of ${unit.spoken.length} characters is over the limit`);
         assert.match(unit.spoken, /^Sentence \d+ .*\.$/, "a part starts or ends inside a sentence");

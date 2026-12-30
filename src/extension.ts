@@ -3,9 +3,9 @@ import * as vscode from "vscode";
 import { AudioServer } from "./reader/AudioServer";
 import { NativePlayer } from "./reader/NativePlayer";
 import { ReaderPanel, type Deps } from "./reader/ReaderPanel";
-import { Synthesizer } from "./reader/Synthesizer";
+import { errorMessage, Synthesizer } from "./reader/Synthesizer";
 import { Telemetry, type TokenPrice } from "./telemetry/Telemetry";
-import { AccessToken, LOCATIONS, readServiceAccount, ServiceAccountError, VertexClient, type Location } from "./tts/VertexClient";
+import { AccessToken, DEFAULT_LOCATION, LOCATIONS, readServiceAccount, ServiceAccountError, VertexClient, type Location } from "./tts/VertexClient";
 
 /** Registers the commands; the reader's shared services are built on first use, so activation never waits on them. */
 export function activate(context: vscode.ExtensionContext): void {
@@ -23,7 +23,7 @@ export function activate(context: vscode.ExtensionContext): void {
             }
             ReaderPanel.show(context, document, await (deps ??= createDeps(context, log)));
         }),
-        vscode.commands.registerCommand("markdownReader.chooseServiceAccount", () => chooseServiceAccount()),
+        vscode.commands.registerCommand("markdownReader.chooseServiceAccount", chooseServiceAccount),
         vscode.commands.registerCommand("markdownReader.clearCache", async () => clearCache((await (deps ??= createDeps(context, log))).synthesizer)),
         {
             dispose: () => void deps?.then((d) => d.server.dispose()),
@@ -39,16 +39,15 @@ export function deactivate(): void {
 let activePlayer: Deps["player"];
 
 async function createDeps(context: vscode.ExtensionContext, log: vscode.LogOutputChannel): Promise<Deps> {
-    const settings = vscode.workspace.getConfiguration("markdownReader");
     const storage = context.globalStorageUri;
     const telemetry = new Telemetry(storage.fsPath);
     const client = new VertexClient(serviceAccountTokens(), () => {
-        const location = config().get<string>("location", "global");
-        return (LOCATIONS as readonly string[]).includes(location) ? (location as Location) : "global";
+        const location = config().get<string>("location", DEFAULT_LOCATION);
+        return (LOCATIONS as readonly string[]).includes(location) ? (location as Location) : DEFAULT_LOCATION;
     });
     const synthesizer = new Synthesizer(vscode.Uri.joinPath(storage, "audio").fsPath, client, telemetry, () => config().get<Record<string, TokenPrice>>("pricePerMillionTokens", {}));
     const server = await AudioServer.start((key) => synthesizer.source(key));
-    const output = settings.get<string>("audioOutput", "webview");
+    const output = config().get<string>("audioOutput", "webview");
     const found = output === "ffplay" ? await NativePlayer.find() : { error: "webview selected" };
     const player = "player" in found ? found.player : undefined;
     activePlayer = player;
@@ -104,7 +103,7 @@ async function chooseServiceAccount(): Promise<void> {
     try {
         await readServiceAccount(file.fsPath);
     } catch (error) {
-        void vscode.window.showErrorMessage(`Markdown Reader: ${error instanceof Error ? error.message : String(error)}`);
+        void vscode.window.showErrorMessage(`Markdown Reader: ${errorMessage(error)}`);
         return;
     }
     await config().update("serviceAccountFile", file.fsPath, vscode.ConfigurationTarget.Global);

@@ -9,8 +9,6 @@ import { PlaybackCoordinator } from "./PlaybackCoordinator";
 import { NotWantedError, Scheduler } from "./Scheduler";
 import { errorMessage, type Playable, type Synthesizer } from "./Synthesizer";
 
-export { MODELS };
-
 /** Languages of the text rules (sentence splitting, words for symbols in code), English first. The engine detects the spoken language itself. */
 export const LANGUAGES: Record<string, string> = {
     en: "English",
@@ -550,8 +548,9 @@ function pickVoice(wanted: string): string {
     return wanted in VOICES ? wanted : DEFAULT_VOICE;
 }
 
+/** The style as sent and cached: surrounding spaces never change the audio. */
 function style(): string {
-    return config().get<string>("style", DEFAULT_STYLE);
+    return config().get<string>("style", DEFAULT_STYLE).trim();
 }
 
 function config(): vscode.WorkspaceConfiguration {

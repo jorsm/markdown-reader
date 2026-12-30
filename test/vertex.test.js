@@ -1,21 +1,12 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { writeFileSync } = require("node:fs");
-const { AccessToken, VertexClient, VertexError, ServiceAccountError, readServiceAccount, pcmOf, wavHeader } = require("../out/tts/VertexClient.js");
-const { TOKEN_URL, serviceAccountFile, signedByAccount, sseStream, completeStream, fakeGoogle } = require("./fakeVertex.js");
+const { AccessToken, VertexError, ServiceAccountError, readServiceAccount, pcmOf } = require("../out/tts/VertexClient.js");
+const { wavHeader } = require("../out/reader/audio.js");
+const { TOKEN_URL, serviceAccountFile, signedByAccount, sseStream, completeStream, fakeGoogle, vertexClient } = require("./fakeVertex.js");
 
 const REQUEST = { text: "Ogni richiesta ha una scheda condivisa.", model: "gemini-3.8-flash-lite-tts", voice: "Algieba", style: "Calm technical narrator." };
-const noWait = async () => undefined;
-
-async function client(google, location = "global") {
-    const tokens = new AccessToken(await readServiceAccount(serviceAccountFile()), google.fetchImpl);
-    return new VertexClient(
-        async () => tokens,
-        () => location,
-        google.fetchImpl,
-        noWait,
-    );
-}
+const client = (google, location) => vertexClient(google, { location });
 
 test("the request carries the text alone, the style as unspoken metadata and the voice, to the global endpoint of the file's project", async () => {
     const google = fakeGoogle();
@@ -133,14 +124,7 @@ test("a 429 before any audio is retried; a failure after audio has started is no
 
 test("a request Vertex never answers times out and is retried, instead of waiting forever with its slot taken", async () => {
     const google = fakeGoogle((call) => (google.ttsCalls().length === 1 ? new Promise((_resolve, reject) => call.signal.addEventListener("abort", () => reject(call.signal.reason))) : completeStream()));
-    const tokens = new AccessToken(await readServiceAccount(serviceAccountFile()), google.fetchImpl);
-    const vertex = new VertexClient(
-        async () => tokens,
-        () => "global",
-        google.fetchImpl,
-        noWait,
-        50,
-    );
+    const vertex = await vertexClient(google, { answerMs: 50 });
     const result = await vertex.stream(REQUEST, () => undefined);
     assert.equal(google.ttsCalls().length, 2);
     assert.equal(result.outputTokens, 50);
@@ -152,14 +136,7 @@ test("the answer timeout does not cut a stream that answered and keeps sending a
         stream = sseStream();
         return stream.response;
     });
-    const tokens = new AccessToken(await readServiceAccount(serviceAccountFile()), google.fetchImpl);
-    const vertex = new VertexClient(
-        async () => tokens,
-        () => "global",
-        google.fetchImpl,
-        noWait,
-        20,
-    );
+    const vertex = await vertexClient(google, { answerMs: 20 });
     const chunks = [];
     const streaming = vertex.stream(REQUEST, (pcm) => chunks.push(pcm));
     while (!stream) await new Promise(setImmediate);

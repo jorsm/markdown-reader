@@ -220,7 +220,7 @@ function setup(tts = () => completeStream()) {
         () => readServiceAccount(ACCOUNT).then((account) => new AccessToken(account, google.fetchImpl)),
         () => "global",
         google.fetchImpl,
-        async () => undefined,
+        { wait: async () => undefined },
     );
     const synthesizer = new Synthesizer(join(dir, "audio"), client, telemetry, () => ({}));
     const server = { origin: "http://127.0.0.1:9", url: (key) => `http://127.0.0.1:9/secret/${key}.wav` };

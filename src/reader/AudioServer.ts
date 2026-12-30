@@ -3,8 +3,8 @@ import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { wavHeader } from "../tts/VertexClient";
-import type { AudioSource, LiveAudio } from "./Synthesizer";
+import { wavHeader, type LiveAudio } from "./audio";
+import type { AudioSource } from "./Synthesizer";
 
 /**
  * Serves unit audio to the panel's audio element and to ffplay over `http://127.0.0.1`, so a unit still streaming

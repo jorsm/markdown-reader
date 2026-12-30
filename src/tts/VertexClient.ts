@@ -1,5 +1,7 @@
 import { createPrivateKey, sign, type KeyObject } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { setTimeout as sleep } from "node:timers/promises";
+import { DEFAULT_SAMPLE_RATE } from "../reader/audio";
 
 /** The Gemini TTS models the reader offers, as the toolbar names them; Flash-Lite trades quality for latency. */
 export const MODELS: Record<string, string> = { "gemini-3.8-flash-lite-tts": "Flash-Lite", "gemini-3.8-flash-tts": "Flash" };
@@ -16,6 +18,9 @@ export const LOCATIONS = [
 
 /** One of {@link LOCATIONS}. */
 export type Location = (typeof LOCATIONS)[number];
+
+/** The endpoint used when the setting names none or an unknown one. */
+export const DEFAULT_LOCATION: Location = "global";
 
 /**
  * Fixed: the key file's `token_uri` is not followed, so a tampered file cannot send the signed assertion elsewhere.
@@ -36,8 +41,6 @@ const RETRY_DELAYS_MS = [
 const IDLE_TIMEOUT_MS = 30_000;
 /** How long Vertex may take to answer a request with its status, before any audio. */
 const ANSWER_TIMEOUT_MS = 20_000;
-/** 16-bit mono PCM at this rate unless the response says otherwise. */
-const DEFAULT_SAMPLE_RATE = 24_000;
 
 /** What is needed from a Google service account JSON key. */
 export interface ServiceAccount {
@@ -171,8 +174,7 @@ export class VertexClient {
         private readonly credentials: () => Promise<AccessToken>,
         private readonly location: () => Location,
         private readonly fetchImpl: typeof fetch = fetch,
-        private readonly wait: (ms: number, signal?: AbortSignal) => Promise<void> = delay,
-        private readonly answerTimeoutMs = ANSWER_TIMEOUT_MS,
+        private readonly timing: VertexTiming = {},
     ) {}
 
     /**
@@ -206,7 +208,7 @@ export class VertexClient {
                 if (bytes || signal?.aborted || delayMs === undefined || !isRetryable(error)) {
                     throw error;
                 }
-                await this.wait(delayMs, signal);
+                await (this.timing.wait ?? ((ms, abort) => sleep(ms, undefined, abort ? { signal: abort } : {})))(delayMs, signal);
             }
         }
     }
@@ -214,16 +216,24 @@ export class VertexClient {
     private async once(request: SynthRequest, take: (pcm: Buffer, rate: number) => void, signal?: AbortSignal): Promise<Usage> {
         const tokens = await this.credentials();
         const response = await this.post(tokens, request, signal);
-        const idle = new AbortController();
-        let timer = setTimeout(() => idle.abort(), IDLE_TIMEOUT_MS);
+        const reader = (response.body as ReadableStream<Uint8Array>).getReader();
+        const decoder = new TextDecoder();
         let usage: Usage = {};
         let pending = "";
+        let idle = false;
+        const stop = () => void reader.cancel();
+        const timer = setTimeout(() => {
+            idle = true;
+            stop();
+        }, IDLE_TIMEOUT_MS);
         const event = (text: string) => {
-            const data = text.split("\n").find((line) => line.startsWith("data:"));
-            if (!data) {
+            // The event's data line; finding it by index spares splitting a line of megabytes of base64.
+            const start = text.startsWith("data:") ? 0 : text.indexOf("\ndata:") + 1;
+            if (!text.startsWith("data:", start)) {
                 return;
             }
-            const message = JSON.parse(data.slice(5)) as StreamMessage;
+            const end = text.indexOf("\n", start);
+            const message = JSON.parse(text.slice(start + 5, end < 0 ? undefined : end)) as StreamMessage;
             if (message.error) {
                 throw new VertexError(message.error.code ?? 500, `Vertex stopped the stream: ${message.error.status ?? "error"}.`, true);
             }
@@ -235,41 +245,33 @@ export class VertexClient {
                 }
             }
         };
+        signal?.addEventListener("abort", stop);
         try {
-            const reader = (response.body as ReadableStream<Uint8Array>).getReader();
-            const decoder = new TextDecoder();
-            const stop = () => void reader.cancel();
-            idle.signal.addEventListener("abort", stop);
-            signal?.addEventListener("abort", stop);
-            try {
-                for (;;) {
-                    const { done, value } = await reader.read();
-                    signal?.throwIfAborted();
-                    if (idle.signal.aborted) {
-                        throw new VertexError(0, `Vertex sent nothing for ${IDLE_TIMEOUT_MS / 1000} s.`, true);
-                    }
-                    if (done) {
-                        break;
-                    }
-                    clearTimeout(timer);
-                    timer = setTimeout(() => idle.abort(), IDLE_TIMEOUT_MS);
-                    pending += decoder.decode(value, { stream: true }).replaceAll("\r", "");
-                    for (let end = pending.indexOf("\n\n"); end >= 0; end = pending.indexOf("\n\n")) {
-                        event(pending.slice(0, end));
-                        pending = pending.slice(end + 2);
-                    }
+            // An event can span many reads: look for its end only in what arrived since the last look.
+            for (let searchFrom = 0; ; searchFrom = Math.max(0, pending.length - 1)) {
+                const { done, value } = await reader.read();
+                signal?.throwIfAborted();
+                if (idle) {
+                    throw new VertexError(0, `Vertex sent nothing for ${IDLE_TIMEOUT_MS / 1000} s.`, true);
                 }
-                event(pending);
-            } catch (error) {
-                // The request has already failed; closing the connection cannot add anything to report.
-                await reader.cancel().catch(() => undefined);
-                throw error;
-            } finally {
-                idle.signal.removeEventListener("abort", stop);
-                signal?.removeEventListener("abort", stop);
+                if (done) {
+                    break;
+                }
+                timer.refresh();
+                pending += decoder.decode(value, { stream: true }).replaceAll("\r", "");
+                for (let end = pending.indexOf("\n\n", searchFrom); end >= 0; end = pending.indexOf("\n\n")) {
+                    event(pending.slice(0, end));
+                    pending = pending.slice(end + 2);
+                }
             }
+            event(pending);
+        } catch (error) {
+            // The request has already failed; closing the connection cannot add anything to report.
+            await reader.cancel().catch(() => undefined);
+            throw error;
         } finally {
             clearTimeout(timer);
+            signal?.removeEventListener("abort", stop);
         }
         return usage;
     }
@@ -279,7 +281,8 @@ export class VertexClient {
         const location = this.location();
         const host = location === "global" ? "aiplatform.googleapis.com" : `aiplatform.${location}.rep.googleapis.com`;
         const url = `https://${host}/v1/projects/${encodeURIComponent(tokens.account.projectId)}/locations/${location}/publishers/google/models/${encodeURIComponent(request.model)}:streamGenerateContent?alt=sse`;
-        const part = { text: request.text, ...(request.style.trim() ? { speechMetadata: { style: request.style.trim() } } : {}) };
+        const style = request.style.trim();
+        const part = { text: request.text, ...(style ? { speechMetadata: { style } } : {}) };
         const body = JSON.stringify({
             contents: [{ role: "user", parts: [part] }],
             generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: request.voice } } } },
@@ -308,9 +311,10 @@ export class VertexClient {
      * timeout ends with the answer: the stream that follows has its own idle timeout.
      */
     private async answered(signal: AbortSignal | undefined, request: (signal: AbortSignal) => Promise<Response>): Promise<Response> {
+        const answerMs = this.timing.answerMs ?? ANSWER_TIMEOUT_MS;
         const controller = new AbortController();
-        const timedOut = new VertexError(0, `Vertex did not answer within ${this.answerTimeoutMs / 1000} s.`, true);
-        const timer = setTimeout(() => controller.abort(timedOut), this.answerTimeoutMs);
+        const timedOut = new VertexError(0, `Vertex did not answer within ${answerMs / 1000} s.`, true);
+        const timer = setTimeout(() => controller.abort(timedOut), answerMs);
         const follow = () => controller.abort(signal?.reason);
         if (signal?.aborted) {
             follow();
@@ -324,6 +328,14 @@ export class VertexClient {
             clearTimeout(timer);
         }
     }
+}
+
+/** Waits and limits of {@link VertexClient}, replaceable so tests need not wait for real. */
+export interface VertexTiming {
+    /** Waits before a retry; aborting `signal` ends the wait. */
+    wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
+    /** How long Vertex may take to answer a request with its status. */
+    answerMs?: number;
 }
 
 interface Usage {
@@ -377,37 +389,4 @@ export function pcmOf(data: Buffer, mimeType: string | undefined): { samples: Bu
         offset += 8 + size + (size % 2);
     }
     throw new VertexError(200, "Vertex returned a WAV without audio data.", true);
-}
-
-/** A WAV header for 16-bit mono PCM; `dataBytes` undefined declares an unknown length, for audio still streaming. */
-export function wavHeader(sampleRate: number, dataBytes?: number): Buffer {
-    const data = dataBytes ?? 0xffffffff - 36;
-    const header = Buffer.alloc(44);
-    header.write("RIFF", 0, "ascii");
-    header.writeUInt32LE(dataBytes === undefined ? 0xffffffff : 36 + data, 4);
-    header.write("WAVEfmt ", 8, "ascii");
-    header.writeUInt32LE(16, 16);
-    header.writeUInt16LE(1, 20);
-    header.writeUInt16LE(1, 22);
-    header.writeUInt32LE(sampleRate, 24);
-    header.writeUInt32LE(sampleRate * 2, 28);
-    header.writeUInt16LE(2, 32);
-    header.writeUInt16LE(16, 34);
-    header.write("data", 36, "ascii");
-    header.writeUInt32LE(data, 40);
-    return header;
-}
-
-function delay(ms: number, signal?: AbortSignal): Promise<void> {
-    return new Promise((resolve, reject) => {
-        const timer = setTimeout(resolve, ms);
-        signal?.addEventListener(
-            "abort",
-            () => {
-                clearTimeout(timer);
-                reject(signal.reason);
-            },
-            { once: true },
-        );
-    });
 }

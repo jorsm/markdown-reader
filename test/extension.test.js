@@ -243,6 +243,18 @@ test("Read Aloud from the palette ignores a custom editor that is not a Markdown
     assert.match(state.warnings[0], /Open a Markdown file/);
 });
 
+test("the settings' defaults and choices in package.json are the ones the code falls back to, so Reset and the panel agree with Settings", () => {
+    const settings = require("../package.json").contributes.configuration.properties;
+    const { DEFAULT_STYLE } = require("../out/reader/ReaderPanel.js");
+    const { MODELS, DEFAULT_MODEL, LOCATIONS, DEFAULT_LOCATION } = require("../out/tts/VertexClient.js");
+    assert.equal(settings["markdownReader.style"].default, DEFAULT_STYLE);
+    assert.deepEqual(settings["markdownReader.model"].enum, Object.keys(MODELS));
+    assert.equal(settings["markdownReader.model"].default, DEFAULT_MODEL);
+    assert.deepEqual(settings["markdownReader.location"].enum, [...LOCATIONS]);
+    assert.equal(settings["markdownReader.location"].default, DEFAULT_LOCATION);
+    assert.deepEqual(Object.keys(settings["markdownReader.pricePerMillionTokens"].default), Object.keys(MODELS));
+});
+
 test("choosing a service account key checks it and saves its path for every workspace", async (t) => {
     const { state, choose } = setup(t);
     const file = serviceAccountFile();

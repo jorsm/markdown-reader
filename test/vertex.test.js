@@ -131,6 +131,47 @@ test("a 429 before any audio is retried; a failure after audio has started is no
     assert.equal(cut.ttsCalls().length, 1);
 });
 
+test("a request Vertex never answers times out and is retried, instead of waiting forever with its slot taken", async () => {
+    const google = fakeGoogle((call) => (google.ttsCalls().length === 1 ? new Promise((_resolve, reject) => call.signal.addEventListener("abort", () => reject(call.signal.reason))) : completeStream()));
+    const tokens = new AccessToken(await readServiceAccount(serviceAccountFile()), google.fetchImpl);
+    const vertex = new VertexClient(
+        async () => tokens,
+        () => "global",
+        google.fetchImpl,
+        noWait,
+        50,
+    );
+    const result = await vertex.stream(REQUEST, () => undefined);
+    assert.equal(google.ttsCalls().length, 2);
+    assert.equal(result.outputTokens, 50);
+});
+
+test("the answer timeout does not cut a stream that answered and keeps sending audio", async () => {
+    let stream;
+    const google = fakeGoogle(() => {
+        stream = sseStream();
+        return stream.response;
+    });
+    const tokens = new AccessToken(await readServiceAccount(serviceAccountFile()), google.fetchImpl);
+    const vertex = new VertexClient(
+        async () => tokens,
+        () => "global",
+        google.fetchImpl,
+        noWait,
+        20,
+    );
+    const chunks = [];
+    const streaming = vertex.stream(REQUEST, (pcm) => chunks.push(pcm));
+    while (!stream) await new Promise(setImmediate);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    stream.audio(Buffer.alloc(480));
+    stream.usage(10, 50);
+    stream.end();
+    await streaming;
+    assert.equal(chunks.length, 1);
+    assert.equal(google.ttsCalls()[0].signal.aborted, false);
+});
+
 test("errors never contain the request text, the token or the key", async () => {
     const google = fakeGoogle(() => new Response(JSON.stringify({ error: { status: "INVALID_ARGUMENT", message: REQUEST.text } }), { status: 400 }));
     const error = await (await client(google)).stream(REQUEST, () => undefined).catch((e) => e);

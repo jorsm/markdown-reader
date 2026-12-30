@@ -87,12 +87,18 @@ function serviceAccountTokens(): () => Promise<AccessToken> {
 async function chooseServiceAccount(): Promise<void> {
     const [file] =
         (await vscode.window.showOpenDialog({
-            title: "Google Cloud service account key (JSON)",
+            title: "Google Cloud service account key (JSON) on this computer",
+            // The key is read by the local extension host: in a remote window the dialog must still show this computer's files.
+            defaultUri: vscode.Uri.file(homedir()),
             openLabel: "Use for Markdown Reader",
             canSelectMany: false,
             filters: { "Service account key": ["json"] },
         })) ?? [];
     if (!file) {
+        return;
+    }
+    if (file.scheme !== "file") {
+        void vscode.window.showErrorMessage("Markdown Reader: choose the key on this computer (Show Local in the dialog), not on the remote machine: the reader calls Vertex AI from here.");
         return;
     }
     try {

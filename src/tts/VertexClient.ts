@@ -34,6 +34,8 @@ const RETRY_DELAYS_MS = [
 ];
 /** A stream that sends nothing for this long has hung. */
 const IDLE_TIMEOUT_MS = 30_000;
+/** How long Vertex may take to answer a request with its status, before any audio. */
+const ANSWER_TIMEOUT_MS = 20_000;
 /** 16-bit mono PCM at this rate unless the response says otherwise. */
 const DEFAULT_SAMPLE_RATE = 24_000;
 
@@ -170,6 +172,7 @@ export class VertexClient {
         private readonly location: () => Location,
         private readonly fetchImpl: typeof fetch = fetch,
         private readonly wait: (ms: number, signal?: AbortSignal) => Promise<void> = delay,
+        private readonly answerTimeoutMs = ANSWER_TIMEOUT_MS,
     ) {}
 
     /**
@@ -282,7 +285,8 @@ export class VertexClient {
             generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: request.voice } } } },
         });
         for (let renewed = false; ; renewed = true) {
-            const response = await this.fetchImpl(url, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${await tokens.get()}` }, body, ...(signal ? { signal } : {}) });
+            const authorization = `Bearer ${await tokens.get()}`;
+            const response = await this.answered(signal, (requestSignal) => this.fetchImpl(url, { method: "POST", headers: { "content-type": "application/json", authorization }, body, signal: requestSignal }));
             if (response.ok) {
                 return response;
             }
@@ -296,6 +300,28 @@ export class VertexClient {
             }
             const hint = status === 401 || status === 403 ? " Check that the service account has the Vertex AI User role on its project." : "";
             throw new VertexError(status, `Vertex answered ${status}${reason ? ` (${reason})` : ""} for ${request.model}.${hint}`, status === 429 || status >= 500);
+        }
+    }
+
+    /**
+     * Runs `request` with a signal that follows `signal` and also aborts if no answer comes within the timeout. The
+     * timeout ends with the answer: the stream that follows has its own idle timeout.
+     */
+    private async answered(signal: AbortSignal | undefined, request: (signal: AbortSignal) => Promise<Response>): Promise<Response> {
+        const controller = new AbortController();
+        const timedOut = new VertexError(0, `Vertex did not answer within ${this.answerTimeoutMs / 1000} s.`, true);
+        const timer = setTimeout(() => controller.abort(timedOut), this.answerTimeoutMs);
+        const follow = () => controller.abort(signal?.reason);
+        if (signal?.aborted) {
+            follow();
+        }
+        signal?.addEventListener("abort", follow, { once: true });
+        try {
+            return await request(controller.signal);
+        } catch (error) {
+            throw controller.signal.reason === timedOut ? timedOut : error;
+        } finally {
+            clearTimeout(timer);
         }
     }
 }

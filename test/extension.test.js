@@ -13,7 +13,7 @@ class TabInputCustom {
     }
 }
 const vscode = {
-    Uri: { joinPath: (base, ...parts) => ({ fsPath: join(base.fsPath, ...parts) }) },
+    Uri: { joinPath: (base, ...parts) => ({ fsPath: join(base.fsPath, ...parts) }), file: (fsPath) => ({ scheme: "file", fsPath }) },
     TabInputCustom,
     ConfigurationTarget: { Global: 1 },
     window: {
@@ -21,7 +21,10 @@ const vscode = {
         visibleTextEditors: [],
         tabGroups: { activeTabGroup: { activeTab: undefined } },
         createOutputChannel: () => ({ info() {}, dispose() {} }),
-        showOpenDialog: async () => current.pick,
+        showOpenDialog: async (options) => {
+            current.dialog = options;
+            return current.pick;
+        },
         showInformationMessage: async (message) => {
             current.infos.push(message);
         },
@@ -243,8 +246,9 @@ test("Read Aloud from the palette ignores a custom editor that is not a Markdown
 test("choosing a service account key checks it and saves its path for every workspace", async (t) => {
     const { state, choose } = setup(t);
     const file = serviceAccountFile();
-    state.pick = [{ fsPath: file }];
+    state.pick = [{ scheme: "file", fsPath: file }];
     await choose();
+    assert.equal(state.dialog.defaultUri.scheme, "file", "in a remote window the dialog must open on this computer");
     assert.equal(state.settings.serviceAccountFile, file);
     assert.deepEqual(state.errors, []);
     assert.deepEqual(state.requests, [], "choosing the file must not call Google");
@@ -253,10 +257,18 @@ test("choosing a service account key checks it and saves its path for every work
 test("choosing a file that is not a service account key keeps the previous setting and says why", async (t) => {
     const { state, choose } = setup(t);
     state.settings.serviceAccountFile = "/previous/sa.json";
-    state.pick = [{ fsPath: serviceAccountFile({ type: "authorized_user" }) }];
+    state.pick = [{ scheme: "file", fsPath: serviceAccountFile({ type: "authorized_user" }) }];
     await choose();
     assert.equal(state.settings.serviceAccountFile, "/previous/sa.json");
     assert.match(state.errors[0], /not a Google service account key/);
+});
+
+test("a key picked on the remote machine of an SSH window is refused, since the local extension host can't read it", async (t) => {
+    const { state, choose } = setup(t);
+    state.pick = [{ scheme: "vscode-remote", fsPath: serviceAccountFile() }];
+    await choose();
+    assert.equal(state.settings.serviceAccountFile, undefined);
+    assert.match(state.errors[0], /on this computer/);
 });
 
 test("without a service account file, synthesis fails with a setup error before any request", async (t) => {

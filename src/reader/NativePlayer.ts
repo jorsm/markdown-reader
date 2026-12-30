@@ -21,8 +21,8 @@ export class NativePlayer implements AudioOutput {
         });
     }
 
-    /** Starts ffplay on `file` at `speed` (atempo keeps the pitch); stops whatever was playing. */
-    play(file: string, speed: number): Promise<PlayResult> {
+    /** Starts ffplay on `url` at `speed` (atempo keeps the pitch); stops whatever was playing. */
+    play(url: string, speed: number): Promise<PlayResult> {
         this.stop();
         const child = spawn(
             this.binary,
@@ -33,7 +33,7 @@ export class NativePlayer implements AudioOutput {
                 "error",
                 "-af",
                 `atempo=${speed}`,
-                file,
+                url,
             ],
             {
                 env: hostEnv(),

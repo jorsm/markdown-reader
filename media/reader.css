@@ -276,3 +276,59 @@ pre code {
 a {
     color: var(--vscode-textLink-foreground);
 }
+
+/* Style: collapsed by default, under the toolbar's status row. */
+.style-section {
+    margin-top: 6px;
+    font-size: 11px;
+}
+
+.style-section summary {
+    width: fit-content;
+    color: var(--vscode-descriptionForeground);
+    cursor: pointer;
+}
+
+.style-section summary:focus-visible,
+.style-section textarea:focus-visible {
+    outline: 1px solid var(--vscode-focusBorder);
+    outline-offset: 2px;
+}
+
+.style-section label {
+    display: block;
+    margin: 6px 0 4px;
+}
+
+.style-section textarea {
+    box-sizing: border-box;
+    width: 100%;
+    resize: vertical;
+    padding: 4px 6px;
+    font-family: var(--vscode-font-family);
+    font-size: var(--vscode-font-size, 13px);
+    color: var(--vscode-input-foreground);
+    background: var(--vscode-input-background);
+    border: 1px solid var(--vscode-input-border, var(--vscode-contrastBorder, transparent));
+    border-radius: 2px;
+}
+
+.style-actions {
+    display: flex;
+    gap: 6px;
+    margin-top: 6px;
+}
+
+.toolbar .style-actions button {
+    width: auto;
+    padding: 0 10px;
+}
+
+.toolbar .style-actions #saveStyle {
+    color: var(--vscode-button-foreground);
+    background: var(--vscode-button-background);
+}
+
+.toolbar .style-actions #saveStyle:hover {
+    background: var(--vscode-button-hoverBackground);
+}

@@ -21,6 +21,7 @@ function fakeVscode() {
     const saveListeners = new Set();
     const changeListeners = new Set();
     const openListeners = new Set();
+    const settings = new Map();
     const fire = (listeners, ...args) => {
         for (const listener of listeners) {
             try {
@@ -127,7 +128,10 @@ function fakeVscode() {
         },
         workspace: {
             asRelativePath: (uri) => uri.path,
-            getConfiguration: () => ({ get: (_key, fallback) => fallback, update: async () => {} }),
+            getConfiguration: () => ({
+                get: (key, fallback) => (settings.has(key) ? settings.get(key) : fallback),
+                update: async (key, value) => (value === undefined ? settings.delete(key) : settings.set(key, value)),
+            }),
             fs: { isWritableFileSystem: (scheme) => (scheme === "file" || scheme === "vscode-remote" ? true : undefined) },
             onDidSaveTextDocument: event(saveListeners),
             onDidChangeTextDocument: event(changeListeners),
@@ -171,6 +175,7 @@ function fakeVscode() {
     };
     return {
         vscode,
+        settings,
         panels,
         listenerErrors,
         errorsShown,
@@ -194,7 +199,8 @@ require.cache.vscode = { id: "vscode", filename: "vscode", loaded: true, exports
 const { ReaderPanel } = require("../out/reader/ReaderPanel.js");
 const { Synthesizer } = require("../out/reader/Synthesizer.js");
 const { Telemetry } = require("../out/telemetry/Telemetry.js");
-const { InworldClient } = require("../out/tts/InworldClient.js");
+const { AccessToken, VertexClient, readServiceAccount } = require("../out/tts/VertexClient.js");
+const { serviceAccountFile, sseStream, completeStream, fakeGoogle } = require("./fakeVertex.js");
 
 function memento() {
     const values = new Map();
@@ -203,29 +209,33 @@ function memento() {
 
 let documents = 0;
 
-/** A document, an extension context and the panel's shared services, with Inworld answering through `fetchImpl`. */
-function setup(fetchImpl) {
+const ACCOUNT = serviceAccountFile();
+
+/** A document, an extension context and the panel's shared services, with Vertex answering through `tts`. */
+function setup(tts = () => completeStream()) {
     const dir = mkdtempSync(join(tmpdir(), "markdown-reader-"));
     const telemetry = new Telemetry(dir);
-    const client = new InworldClient(async () => "a2V5", fetchImpl);
+    const google = fakeGoogle(tts);
+    const client = new VertexClient(
+        () => readServiceAccount(ACCOUNT).then((account) => new AccessToken(account, google.fetchImpl)),
+        () => "global",
+        google.fetchImpl,
+        async () => undefined,
+    );
     const synthesizer = new Synthesizer(join(dir, "audio"), client, telemetry, () => ({}));
+    const server = { origin: "http://127.0.0.1:9", url: (key) => `http://127.0.0.1:9/secret/${key}.wav` };
     const player = { play: async () => "ended", pause() {}, resume() {}, stop() {} };
     const path = `/docs/spec-${++documents}.md`;
     const document = { uri: { scheme: "file", path, toString: () => `file://${path}` }, isDirty: false, isClosed: false, getText: () => "# Title\n\nA first sentence. A second one.\n" };
     fake.documentsByUri.set(document.uri.toString(), document);
     const context = { extensionUri: { fsPath: dir }, globalState: memento(), workspaceState: memento() };
-    return { document, context, deps: { client, player, synthesizer, telemetry } };
+    return { document, context, google, deps: { player, synthesizer, telemetry, server } };
 }
-
-const voices = async () => new Response(JSON.stringify({ voices: [{ voiceId: "Jason", displayName: "Jason", description: "", languages: ["en"] }] }), { status: 200 });
 
 const lastRender = (panel) => panel.posted.filter((message) => message.type === "render").at(-1);
 
 test("an external clean-document reload refreshes the preview without synthesizing audio", async () => {
-    const { document, context, deps } = setup((url) => {
-        assert.ok(url.endsWith("/voices"), "refreshing an idle preview must not synthesize");
-        return voices();
-    });
+    const { document, context, deps, google } = setup();
     ReaderPanel.show(context, document, deps);
     const panel = fake.panels.at(-1);
     try {
@@ -237,15 +247,16 @@ test("an external clean-document reload refreshes the preview without synthesizi
         assert.ok(lastRender(panel).html.includes("Externally saved addition."));
         assert.ok(
             original.units.every((unit) => lastRender(panel).units.some((next) => next.id === unit.id)),
-            "unchanged sentences retain their audio-cache identities",
+            "unchanged paragraphs retain their audio-cache identities",
         );
+        assert.deepEqual(google.ttsCalls(), [], "refreshing an idle preview must not synthesize");
     } finally {
         panel.dispose();
     }
 });
 
 test("unsaved edits wait for save, and duplicate clean/save events do not render the same content again", async () => {
-    const { document, context, deps } = setup(voices);
+    const { document, context, deps } = setup();
     ReaderPanel.show(context, document, deps);
     const panel = fake.panels.at(-1);
     const watcher = fake.watchers.at(-1);
@@ -273,8 +284,8 @@ test("unsaved edits wait for save, and duplicate clean/save events do not render
 });
 
 test("document and watcher events for another URI leave this preview alone", async () => {
-    const { document, context, deps } = setup(voices);
-    const other = setup(voices).document;
+    const { document, context, deps } = setup();
+    const other = setup().document;
     ReaderPanel.show(context, document, deps);
     const panel = fake.panels.at(-1);
     const watcher = fake.watchers.at(-1);
@@ -297,7 +308,7 @@ test("document and watcher events for another URI leave this preview alone", asy
 });
 
 test("changed or recreated closed SSH files reopen by URI and refresh the preview and source navigation", async () => {
-    const { document, context, deps } = setup(voices);
+    const { document, context, deps } = setup();
     document.uri = {
         scheme: "vscode-remote",
         path: "/work/spec [draft].md",
@@ -338,7 +349,7 @@ test("changed or recreated closed SSH files reopen by URI and refresh the previe
 });
 
 test("reopening a source with a new TextDocument instance still refreshes on open and save", async () => {
-    const { document, context, deps } = setup(voices);
+    const { document, context, deps } = setup();
     ReaderPanel.show(context, document, deps);
     const panel = fake.panels.at(-1);
     try {
@@ -356,7 +367,7 @@ test("reopening a source with a new TextDocument instance still refreshes on ope
 });
 
 test("closing a panel disposes its watcher and drops a pending file reload", async (t) => {
-    const { document, context, deps } = setup(voices);
+    const { document, context, deps } = setup();
     ReaderPanel.show(context, document, deps);
     const panel = fake.panels.at(-1);
     const watcher = fake.watchers.at(-1);
@@ -381,7 +392,7 @@ test("closing a panel disposes its watcher and drops a pending file reload", asy
 });
 
 test("a failed closed-source reload can be retried on the next file event", async () => {
-    const { document, context, deps } = setup(voices);
+    const { document, context, deps } = setup();
     ReaderPanel.show(context, document, deps);
     const panel = fake.panels.at(-1);
     const watcher = fake.watchers.at(-1);
@@ -403,8 +414,7 @@ test("a failed closed-source reload can be retried on the next file event", asyn
 });
 
 test("a saved refresh preserves playback when the current sentence still exists", { timeout: 5000 }, async () => {
-    const fetchImpl = async (url) => (url.endsWith("/voices") ? voices() : new Response(JSON.stringify({ audioContent: Buffer.from("audio").toString("base64"), usage: { processedCharactersCount: 12 } }), { status: 200 }));
-    const { document, context, deps } = setup(fetchImpl);
+    const { document, context, deps } = setup();
     let started;
     const playing = new Promise((resolve) => (started = resolve));
     let settle;
@@ -441,7 +451,7 @@ test("a saved refresh preserves playback when the current sentence still exists"
 });
 
 test("reopening the panel after closing it throws Webview is disposed", async () => {
-    const { document, context, deps } = setup(voices);
+    const { document, context, deps } = setup();
     const errors = fake.errorsShown.length;
     const opened = fake.panels.length;
     for (let round = 1; round <= 3; round++) {
@@ -459,46 +469,80 @@ test("reopening the panel after closing it throws Webview is disposed", async ()
     assert.deepEqual(fake.errorsShown.slice(errors), []);
 });
 
-test("an Inworld reply that arrives after the panel closes is dropped instead of throwing Webview is disposed", async () => {
-    let answer;
-    const { document, context, deps } = setup(() => new Promise((resolve) => (answer = resolve)));
+test("a stream still arriving when the panel closes is dropped instead of throwing Webview is disposed", async () => {
+    let stream;
+    const { document, context, deps } = setup(() => {
+        stream = sseStream();
+        return stream.response;
+    });
     const errors = fake.errorsShown.length;
     ReaderPanel.show(context, document, deps);
     const panel = fake.panels.at(-1);
-    const handled = panel.receive({ type: "ready" });
-    while (!answer) {
+    await panel.receive({ type: "ready" });
+    const handled = panel.receive({ type: "start", id: lastRender(panel).units[0].id });
+    while (!stream) {
         await new Promise(setImmediate);
     }
     panel.dispose();
-    answer(await voices());
+    try {
+        stream.audio(Buffer.alloc(480));
+        stream.end();
+    } catch {
+        // Closing the panel aborted the request, which may already have closed the stream.
+    }
     await assert.doesNotReject(handled);
+    await new Promise((resolve) => setTimeout(resolve, 20));
     assert.deepEqual(fake.listenerErrors.map(String), []);
     assert.deepEqual(fake.errorsShown.slice(errors), []);
 });
 
-test("accepting a replacement key can reload voices in a panel whose first request was rejected", async () => {
-    let accepted = false;
-    const { document, context, deps } = setup(() => (accepted ? voices() : new Response("Unauthorized", { status: 401 })));
+test("the voice list is Gemini's prebuilt voices with Algieba chosen first, and plays go to the local audio server", async () => {
+    const { document, context, deps, google } = setup();
+    const plays = [];
+    deps.player = { play: async (url) => (plays.push(url), "ended"), pause() {}, resume() {}, stop() {} };
     ReaderPanel.show(context, document, deps);
     const panel = fake.panels.at(-1);
     try {
         await panel.receive({ type: "ready" });
-        assert.ok(!panel.posted.some((message) => message.type === "voices"));
-        accepted = true;
-        await ReaderPanel.refreshVoices();
-        const available = panel.posted.find((message) => message.type === "voices");
-        assert.deepEqual(
-            available.voices.map((voice) => voice.voiceId),
-            ["Jason"],
-        );
+        const voices = panel.posted.find((message) => message.type === "voices");
+        assert.equal(voices.choice.voice, "Algieba");
+        assert.equal(voices.voices.length, 30);
+        assert.ok(voices.voices.some((voice) => voice.voiceId === "Kore" && voice.description === "Firm"));
+        await panel.receive({ type: "start", id: lastRender(panel).units[0].id });
+        while (plays.length < 2) await new Promise(setImmediate);
+        assert.match(plays[0], /^http:\/\/127\.0\.0\.1:9\/secret\/[0-9a-f]{32}\.wav$/);
+        assert.equal(google.ttsCalls()[0].body.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, "Algieba");
     } finally {
         panel.dispose();
     }
 });
 
+test("a saved style is sent with the next requests, and Reset returns to the default without storing it", async () => {
+    const { document, context, deps, google } = setup();
+    ReaderPanel.show(context, document, deps);
+    const panel = fake.panels.at(-1);
+    try {
+        await panel.receive({ type: "ready" });
+        const { defaultStyle, style } = lastRender(panel);
+        assert.equal(style, defaultStyle);
+        assert.match(defaultStyle, /technical/);
+        await panel.receive({ type: "style", value: "  Slow and warm.  " });
+        assert.equal(fake.settings.get("style"), "Slow and warm.");
+        assert.equal(panel.posted.at(-1).style, "Slow and warm.");
+        await panel.receive({ type: "start", id: lastRender(panel).units[0].id });
+        while (!google.ttsCalls().length) await new Promise(setImmediate);
+        assert.deepEqual(google.ttsCalls()[0].body.contents[0].parts[0].speechMetadata, { style: "Slow and warm." });
+        await panel.receive({ type: "style" });
+        assert.equal(fake.settings.has("style"), false, "the default is not copied into the user's settings");
+        assert.equal(panel.posted.at(-1).style, defaultStyle);
+    } finally {
+        panel.dispose();
+        fake.settings.delete("style");
+    }
+});
+
 test("opening or closing an idle panel leaves native playback alone; starting it hands ownership over", { timeout: 5000 }, async () => {
-    const fetchImpl = async (url) => (url.endsWith("/voices") ? voices() : new Response(JSON.stringify({ audioContent: Buffer.from("audio").toString("base64"), usage: { processedCharactersCount: 12 } }), { status: 200 }));
-    const { document, context, deps } = setup(fetchImpl);
+    const { document, context, deps } = setup();
     let pending;
     const plays = [];
     let stops = 0;
@@ -534,11 +578,11 @@ test("opening or closing an idle panel leaves native playback alone; starting it
     try {
         await start(first, 1);
         assert.equal(stops, 0);
-        const idle = await open(setup(fetchImpl).document);
+        const idle = await open(setup().document);
         idle.dispose();
         assert.equal(stops, 0, "initializing or closing an inactive panel must not stop the shared player");
         assert.equal(state(first), "playing");
-        second = await open(setup(fetchImpl).document);
+        second = await open(setup().document);
         await start(second, 2);
         assert.equal(stops, 1, "claiming playback stops the previous owner exactly once");
         assert.equal(state(first), "stopped");
@@ -555,7 +599,7 @@ test("opening or closing an idle panel leaves native playback alone; starting it
 });
 
 test("a remote document renders its current text and source navigation returns to that document", async () => {
-    const { document, context, deps } = setup(voices);
+    const { document, context, deps } = setup();
     document.uri = {
         scheme: "vscode-remote",
         path: "/work/remote-spec.md",

@@ -4,31 +4,62 @@ const { mkdtempSync, readdirSync, readFileSync, statSync } = require("node:fs");
 const { join } = require("node:path");
 const { tmpdir } = require("node:os");
 const { Telemetry } = require("../out/telemetry/Telemetry.js");
-const { InworldClient } = require("../out/tts/InworldClient.js");
-const { Synthesizer } = require("../out/reader/Synthesizer.js");
+const { AccessToken, VertexClient, readServiceAccount } = require("../out/tts/VertexClient.js");
+const { Synthesizer, cacheKey } = require("../out/reader/Synthesizer.js");
+const { AudioServer } = require("../out/reader/AudioServer.js");
 const { renderDocument } = require("../out/text/units.js");
+const { serviceAccountFile, sseStream, fakeGoogle } = require("./fakeVertex.js");
 
 const MARKER = "zebra-marker-7f3a";
-const KEY = "c2VjcmV0LWtleS1mb3ItdGVzdHM=";
+const PRICES = { "gemini-3.8-flash-lite-tts": { input: 1, output: 12 } };
 
-/** A fake Inworld: answers like the real unary endpoint and counts billed characters as sent. */
-function fakeInworld() {
-    const calls = [];
-    const fetchImpl = async (url, init) => {
-        const body = JSON.parse(init.body);
-        calls.push({ url, body, auth: init.headers.Authorization });
-        return new Response(JSON.stringify({ audioContent: Buffer.from("ID3 fake audio").toString("base64"), usage: { processedCharactersCount: body.text.length, modelId: body.modelId } }), { status: 200 });
-    };
-    return { calls, fetchImpl };
+async function setup(tts) {
+    const dir = mkdtempSync(join(tmpdir(), "markdown-reader-"));
+    const google = fakeGoogle(tts);
+    const tokens = new AccessToken(await readServiceAccount(serviceAccountFile()), google.fetchImpl);
+    const client = new VertexClient(
+        async () => tokens,
+        () => "global",
+        google.fetchImpl,
+        async () => undefined,
+    );
+    const telemetry = new Telemetry(dir);
+    const synthesizer = new Synthesizer(join(dir, "audio"), client, telemetry, () => PRICES);
+    const job = { text: `This paragraph carries ${MARKER}.`, voice: "Algieba", model: "gemini-3.8-flash-lite-tts", style: "Calm.", language: "en", doc: "docs/specs/x.md" };
+    return { dir, google, telemetry, synthesizer, job };
 }
 
-function setup() {
+/** A synthesizer over a stub client whose stream the test drives: `stream.audio`, `stream.finish`, `stream.fail`. */
+function stubbed() {
     const dir = mkdtempSync(join(tmpdir(), "markdown-reader-"));
-    const { calls, fetchImpl } = fakeInworld();
+    const streams = [];
+    const client = {
+        stream: (request, onAudio, signal) =>
+            new Promise((resolve, reject) => {
+                const stream = {
+                    signal,
+                    audio: (pcm) => onAudio(pcm, 24000),
+                    finish: () => resolve({ sampleRate: 24000, inputTokens: 1, outputTokens: 2, firstAudioMs: 1, totalMs: 2, audioMs: 3 }),
+                    fail: (error) => reject(error),
+                };
+                signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+                streams.push(stream);
+            }),
+    };
     const telemetry = new Telemetry(dir);
-    const synthesizer = new Synthesizer(join(dir, "audio"), new InworldClient(async () => KEY, fetchImpl), telemetry, () => ({ "inworld-tts-2-flash": 15 }));
-    const job = { text: `This sentence carries ${MARKER}.`, voiceId: "Elliot", modelId: "inworld-tts-2-flash", language: "en", context: [`Earlier ${MARKER} context.`], doc: "docs/specs/x.md" };
-    return { dir, calls, telemetry, synthesizer, job };
+    const synthesizer = new Synthesizer(join(dir, "audio"), client, telemetry, () => PRICES);
+    const job = { text: "A paragraph.", voice: "Algieba", model: "gemini-3.8-flash-lite-tts", style: "", language: "en", doc: "probe.md" };
+    return { dir, streams, telemetry, synthesizer, job };
+}
+
+const tick = () => new Promise(setImmediate);
+
+/** Waits until `condition` holds: preparing checks the cache on disk before it starts a stream. */
+async function until(condition) {
+    for (let i = 0; i < 1000 && !condition(); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    assert.ok(condition(), "timed out waiting");
 }
 
 function allFiles(dir) {
@@ -37,199 +68,260 @@ function allFiles(dir) {
         .filter((f) => statSync(f).isFile());
 }
 
-test("document text and the API key never reach telemetry or the spend ledger", async () => {
-    const { dir, synthesizer, job } = setup();
-    await synthesizer.ensure(job);
-    await synthesizer.ensure(job);
-    for (const file of allFiles(dir).filter((f) => !f.endsWith(".mp3"))) {
+test("document text, tokens and the key never reach telemetry or the spend ledger", async () => {
+    const { dir, synthesizer, job } = await setup();
+    await (
+        await synthesizer.prepare(job)
+    ).done;
+    await (
+        await synthesizer.prepare(job)
+    ).done;
+    for (const file of allFiles(dir).filter((f) => !f.endsWith(".wav"))) {
         const content = readFileSync(file, "utf8");
         assert.ok(!content.includes(MARKER), `${file} contains document text`);
-        assert.ok(!content.includes(KEY), `${file} contains the API key`);
+        assert.ok(!content.includes("token-1"), `${file} contains an access token`);
+        assert.ok(!content.includes("PRIVATE KEY"), `${file} contains the key`);
     }
 });
 
-test("spend uses Inworld's billed characters, and a cache hit costs nothing and makes no request", async () => {
-    const { calls, telemetry, synthesizer, job } = setup();
-    await synthesizer.ensure(job);
-    await synthesizer.ensure(job);
-    assert.equal(calls.length, 1);
+test("spend is input and output tokens at their prices, and a cache hit costs nothing and makes no request", async () => {
+    const { google, telemetry, synthesizer, job } = await setup();
+    await (
+        await synthesizer.prepare(job)
+    ).done;
+    await (
+        await synthesizer.prepare(job)
+    ).done;
+    assert.equal(google.ttsCalls().length, 1);
     const month = telemetry.monthSpend();
-    assert.equal(month.charsBilled, job.text.length);
-    assert.equal(month.costUsd, (job.text.length * 15) / 1_000_000);
+    assert.equal(month.costUsd, (10 * 1 + 50 * 12) / 1_000_000);
     assert.equal(month.requests, 1);
     assert.equal(month.cacheHits, 1);
 });
 
-test("a different voice is a different cache entry", async () => {
-    const { calls, synthesizer, job } = setup();
-    await synthesizer.ensure(job);
-    await synthesizer.ensure({ ...job, voiceId: "Beatrice" });
-    await synthesizer.ensure(job);
-    assert.equal(calls.length, 2);
+test("voice, style and model each make a different cache entry; the language alone does not", async () => {
+    const { google, synthesizer, job } = await setup();
+    for (const variant of [
+        job,
+        { ...job, voice: "Kore" },
+        { ...job, style: "Excited." },
+        { ...job, model: "gemini-3.8-flash-tts" },
+        { ...job, language: "it" },
+    ]) {
+        await (
+            await synthesizer.prepare(variant)
+        ).done;
+    }
+    assert.equal(google.ttsCalls().length, 4);
+    assert.notEqual(cacheKey(job), cacheKey({ ...job, style: " Calm. x" }));
+    assert.equal(cacheKey(job), cacheKey({ ...job, style: " Calm. " }), "surrounding spaces do not change the audio");
 });
 
-test("snake_case speech bypasses cached symbol-word audio and caches the corrected narration", async () => {
-    const { calls, synthesizer, job } = setup();
-    const previousText = "billings trattino basso consumption trattino basso daily trattino basso usage";
-    const previousFile = await synthesizer.ensure({ ...job, language: "it", text: previousText });
+test("snake_case speech is sent without separator words, so cached symbol-word audio is not reused", async () => {
+    const { google, synthesizer, job } = await setup();
     const [unit] = renderDocument("`billings_consumption_daily_usage`", "it").units;
-    const correctedJob = { ...job, language: "it", text: unit.spoken };
-    const correctedFile = await synthesizer.ensure(correctedJob);
-    assert.notEqual(correctedFile, previousFile);
-    assert.equal(await synthesizer.ensure(correctedJob), correctedFile);
+    await (
+        await synthesizer.prepare({ ...job, language: "it", text: unit.spoken })
+    ).done;
+    assert.equal(google.ttsCalls()[0].body.contents[0].parts[0].text, "billings consumption daily usage");
+});
+
+test("a unit is playable at its first audio chunk, long before its stream ends, and is cached as WAV when it ends", async () => {
+    const { synthesizer, streams, job } = stubbed();
+    let playable;
+    const preparing = synthesizer.prepare(job).then((p) => (playable = p));
+    await until(() => streams.length === 1);
+    assert.equal(playable, undefined, "nothing to play before audio arrives");
+    streams[0].audio(Buffer.alloc(480, 1));
+    await preparing;
+    const source = await synthesizer.source(playable.key);
+    assert.ok("live" in source, "while streaming, the audio comes from the live stream");
+    streams[0].audio(Buffer.alloc(480, 2));
+    streams[0].finish();
+    await playable.done;
+    const cached = await synthesizer.source(playable.key);
+    const wav = readFileSync(cached.file);
+    assert.equal(wav.subarray(0, 4).toString(), "RIFF");
+    assert.equal(wav.readUInt32LE(40), 960, "the cached WAV declares exactly the audio it holds");
     assert.deepEqual(
-        calls.map((call) => call.body.text),
-        [
-            previousText,
-            "billings consumption daily usage",
-        ],
+        wav.subarray(44),
+        Buffer.concat([
+            Buffer.alloc(480, 1),
+            Buffer.alloc(480, 2),
+        ]),
     );
 });
 
-test("preceding text goes to Inworld as unspoken synthesis context, not as text to speak", async () => {
-    const { calls, synthesizer, job } = setup();
-    await synthesizer.ensure(job);
-    assert.equal(calls[0].body.text, job.text);
-    assert.deepEqual(calls[0].body.synthesisContext, { previousRequests: [{ text: job.context[0] }] });
-    assert.equal(calls[0].auth, `Basic ${KEY}`);
+test("a stream that fails after its first chunk leaves no cache file, so a later attempt synthesizes again", async () => {
+    const { dir, synthesizer, streams, job } = stubbed();
+    const preparing = synthesizer.prepare(job);
+    await until(() => streams.length === 1);
+    streams[0].audio(Buffer.alloc(480));
+    const playable = await preparing;
+    streams[0].fail(new Error("stream cut"));
+    await assert.rejects(playable.done, /stream cut/);
+    assert.equal(await synthesizer.source(playable.key), undefined);
+    assert.ok(!allFiles(dir).some((file) => file.endsWith(".wav") || file.endsWith(".part")));
+    const retry = synthesizer.prepare(job);
+    await until(() => streams.length === 2);
+    streams[1].audio(Buffer.alloc(480));
+    streams[1].finish();
+    await (
+        await retry
+    ).done;
 });
 
-test("the month total counts the first spend of the month once", async () => {
-    const { telemetry, synthesizer, job } = setup();
-    await synthesizer.ensure(job);
-    assert.equal(telemetry.monthSpend().charsBilled, job.text.length);
-    assert.equal(telemetry.sessionSpend().charsBilled, job.text.length);
+test("simultaneous requests for identical audio share one stream and record one bill", async () => {
+    const { synthesizer, streams, telemetry, job } = stubbed();
+    const both = Promise.all([
+        synthesizer.prepare(job),
+        synthesizer.prepare(job),
+    ]);
+    await until(() => streams.length === 1);
+    await tick();
+    assert.equal(streams.length, 1);
+    streams[0].audio(Buffer.alloc(480));
+    streams[0].finish();
+    const [
+        a,
+        b,
+    ] = await both;
+    assert.equal(a.key, b.key);
+    await a.done;
+    assert.equal(telemetry.monthSpend().requests, 1);
+    assert.equal(telemetry.monthSpend().cacheHits, 1);
+});
+
+test("dropping one waiter leaves the shared stream running; dropping every waiter aborts it", async () => {
+    const { synthesizer, streams, job } = stubbed();
+    const first = new AbortController();
+    const second = new AbortController();
+    const a = synthesizer.prepare(job, first.signal);
+    const b = synthesizer.prepare(job, second.signal);
+    await until(() => streams.length === 1);
+    await tick();
+    first.abort();
+    await assert.rejects(a, { name: "AbortError" });
+    assert.equal(streams[0].signal.aborted, false);
+    second.abort();
+    await assert.rejects(b, { name: "AbortError" });
+    assert.equal(streams[0].signal.aborted, true);
 });
 
 test("clearing the cache tells listeners first, then deletes every audio file", async () => {
-    const { dir, calls, synthesizer, job } = setup();
-    await synthesizer.ensure(job);
-    assert.deepEqual(await synthesizer.stats(), { files: 1, bytes: Buffer.from("ID3 fake audio").length });
+    const { dir, google, synthesizer, job } = await setup();
+    await (
+        await synthesizer.prepare(job)
+    ).done;
+    assert.equal((await synthesizer.stats()).files, 1);
     let filesWhenNotified;
     synthesizer.onDidClear(() => (filesWhenNotified = readdirSync(join(dir, "audio")).length));
     await synthesizer.clear();
     assert.equal(filesWhenNotified, 1, "listeners run before the files are deleted, so playback stops first");
     assert.deepEqual(await synthesizer.stats(), { files: 0, bytes: 0 });
-    await synthesizer.ensure(job);
-    assert.equal(calls.length, 2, "a cleared unit is synthesized again");
+    await (
+        await synthesizer.prepare(job)
+    ).done;
+    assert.equal(google.ttsCalls().length, 2, "a cleared unit is synthesized again");
 });
 
-test("a truncated response leaves no cached audio, so a later attempt can synthesize the sentence", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "markdown-reader-"));
-    let requests = 0;
-    const client = new InworldClient(
-        async () => KEY,
-        async () => {
-            requests++;
-            return requests === 1 ? new Response('{"audioContent":', { status: 200 }) : new Response(JSON.stringify({ audioContent: Buffer.from("ID3 fake audio").toString("base64"), usage: { processedCharactersCount: 12 } }), { status: 200 });
-        },
-    );
-    const synthesizer = new Synthesizer(join(dir, "audio"), client, new Telemetry(dir), () => ({}));
-    const job = { text: "A real sentence.", voiceId: "Jason", modelId: "inworld-tts-2-flash", language: "en", context: [], doc: "probe.md" };
-    await assert.rejects(synthesizer.ensure(job), /unreadable JSON response/);
-    assert.deepEqual(readdirSync(join(dir, "audio")), [], "a failed response must not poison the audio cache");
-    const file = await synthesizer.ensure(job);
-    assert.equal(readFileSync(file, "utf8"), "ID3 fake audio");
-    assert.equal(requests, 2, "the retry must reach the provider instead of finding an empty cache entry");
-});
-
-test("simultaneous requests for identical audio share one synthesis and record one bill", async () => {
-    const { synthesizer, job, calls, telemetry, dir } = setup();
-    const files = await Promise.all([
-        synthesizer.ensure(job),
-        synthesizer.ensure(job),
-    ]);
-    assert.equal(files[0], files[1]);
-    assert.equal(calls.length, 1);
-    assert.equal(telemetry.monthSpend().requests, 1);
-    assert.equal(telemetry.monthSpend().cacheHits, 1);
-    assert.equal(telemetry.monthSpend().charsBilled, job.text.length);
-    assert.ok(!allFiles(dir).some((file) => file.endsWith(".part")));
-});
-
-test("cancelling one waiter leaves the shared synthesis running for the other panel", async () => {
-    const { dir, telemetry, job } = setup();
-    let complete;
-    let providerSignal;
-    const client = {
-        synthesize: (_job, signal) => {
-            providerSignal = signal;
-            return new Promise((resolve) => {
-                complete = resolve;
-            });
-        },
-    };
-    const synthesizer = new Synthesizer(join(dir, "audio"), client, telemetry, () => ({}));
-    const abort = new AbortController();
-    const first = synthesizer.ensure(job, abort.signal);
-    const firstRejected = assert.rejects(first, { name: "AbortError" });
-    const second = synthesizer.ensure(job);
-    while (!complete) await new Promise(setImmediate);
-    abort.abort();
-    await firstRejected;
-    assert.equal(providerSignal.aborted, false);
-    complete({ audio: Buffer.from("audio"), charsBilled: job.text.length, totalMs: 1, audioMs: 1 });
-    assert.equal(readFileSync(await second, "utf8"), "audio");
-    assert.equal(telemetry.monthSpend().requests, 1);
-});
-
-test("cancelling every waiter aborts the provider and allows an immediate retry", async () => {
-    const { dir, telemetry, job } = setup();
-    let providerSignal;
-    let requests = 0;
-    const client = {
-        synthesize: (_job, signal) => {
-            requests++;
-            providerSignal = signal;
-            if (requests > 1) return Promise.resolve({ audio: Buffer.from("retry audio"), charsBilled: job.text.length, totalMs: 1, audioMs: 1 });
-            return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
-        },
-    };
-    const synthesizer = new Synthesizer(join(dir, "audio"), client, telemetry, () => ({}));
-    const abort = new AbortController();
-    const first = synthesizer.ensure(job, abort.signal);
-    const second = synthesizer.ensure(job, abort.signal);
-    const rejected = Promise.all([
-        assert.rejects(first, { name: "AbortError" }),
-        assert.rejects(second, { name: "AbortError" }),
-    ]);
-    while (!providerSignal) await new Promise(setImmediate);
-    abort.abort();
-    await rejected;
-    assert.equal(providerSignal.aborted, true);
-    assert.equal(readFileSync(await synthesizer.ensure(job), "utf8"), "retry audio");
-    assert.equal(requests, 2);
-});
-
-test("independent synthesizers cannot collide on a temporary cache file", async () => {
-    const { dir, synthesizer, job, telemetry } = setup();
-    const { fetchImpl } = fakeInworld();
-    const second = new Synthesizer(join(dir, "audio"), new InworldClient(async () => KEY, fetchImpl), telemetry, () => ({}));
-    const files = await Promise.all([
-        synthesizer.ensure(job),
-        second.ensure(job),
-    ]);
-    files.forEach((file) => assert.equal(readFileSync(file, "utf8"), "ID3 fake audio"));
-    assert.ok(!allFiles(dir).some((file) => file.endsWith(".part")));
-    assert.equal(telemetry.monthSpend().requests, 2, "separate hosts may synthesize twice, and both bills must be retained");
-});
-
-test("synthesis error messages are limited to the first 50 characters", async () => {
-    const { dir, telemetry, job } = setup();
+test("synthesis error messages in telemetry are limited to the first 50 characters", async () => {
+    const { dir, synthesizer, streams, telemetry, job } = stubbed();
     const message = "x".repeat(90);
-    const synthesizer = new Synthesizer(
-        join(dir, "audio"),
-        {
-            synthesize: async () => {
-                throw new Error(message);
-            },
-        },
-        telemetry,
-        () => ({}),
-    );
-    await assert.rejects(synthesizer.ensure(job), { message });
-    const file = allFiles(join(dir, "telemetry"))[0];
-    const event = JSON.parse(readFileSync(file, "utf8").trim());
+    const preparing = synthesizer.prepare(job);
+    await until(() => streams.length === 1);
+    streams[0].fail(new Error(message));
+    await assert.rejects(preparing, { message });
+    const event = JSON.parse(readFileSync(allFiles(join(dir, "telemetry"))[0], "utf8").trim());
     assert.equal(event.error, message.slice(0, 50));
     assert.equal(telemetry.monthSpend().requests, 0);
+});
+
+test("the audio server streams a unit to a client before its stream ends, then serves the cached WAV", async () => {
+    const { synthesizer, streams, job } = stubbed();
+    const server = await AudioServer.start((key) => synthesizer.source(key));
+    try {
+        const preparing = synthesizer.prepare(job);
+        await until(() => streams.length === 1);
+        streams[0].audio(Buffer.alloc(480, 1));
+        const { key, done } = await preparing;
+        assert.match(server.url(key), /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{32}\/[0-9a-f]{32}\.wav$/);
+        const response = await fetch(server.url(key));
+        assert.equal(response.headers.get("content-type"), "audio/wav");
+        const reader = response.body.getReader();
+        let received = Buffer.alloc(0);
+        while (received.length < 44 + 480) {
+            received = Buffer.concat([
+                received,
+                Buffer.from((await reader.read()).value),
+            ]);
+        }
+        assert.equal(received.readUInt32LE(4), 0xffffffff, "a live unit is a WAV of unknown length");
+        streams[0].audio(Buffer.alloc(480, 2));
+        streams[0].finish();
+        for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+            received = Buffer.concat([
+                received,
+                Buffer.from(chunk.value),
+            ]);
+        }
+        assert.deepEqual(
+            received.subarray(44),
+            Buffer.concat([
+                Buffer.alloc(480, 1),
+                Buffer.alloc(480, 2),
+            ]),
+        );
+        await done;
+        const cached = Buffer.from(await (await fetch(server.url(key))).arrayBuffer());
+        assert.equal(cached.readUInt32LE(40), 960);
+    } finally {
+        server.dispose();
+    }
+});
+
+test("the audio server answers 404 to a wrong secret and to unknown audio, so other local pages can't fetch it", async () => {
+    const { synthesizer } = stubbed();
+    const server = await AudioServer.start((key) => synthesizer.source(key));
+    try {
+        const key = "a".repeat(32);
+        assert.equal((await fetch(server.url(key))).status, 404);
+        assert.equal((await fetch(`${server.origin}/${"0".repeat(32)}/${key}.wav`)).status, 404);
+    } finally {
+        server.dispose();
+    }
+});
+
+test("a stream that fails while a client listens cuts the connection, so the player sees an error, not a short success", async () => {
+    const { synthesizer, streams, job } = stubbed();
+    const server = await AudioServer.start((key) => synthesizer.source(key));
+    try {
+        const preparing = synthesizer.prepare(job);
+        await until(() => streams.length === 1);
+        streams[0].audio(Buffer.alloc(480));
+        const { key, done } = await preparing;
+        const response = await fetch(server.url(key));
+        const body = response.arrayBuffer();
+        streams[0].fail(new Error("stream cut"));
+        await assert.rejects(done);
+        await assert.rejects(body);
+    } finally {
+        server.dispose();
+    }
+});
+
+test("a real stream through the Vertex client is playable at its first event", async () => {
+    let stream;
+    const { synthesizer, job } = await setup(() => {
+        stream = sseStream();
+        return stream.response;
+    });
+    const preparing = synthesizer.prepare(job);
+    await until(() => stream);
+    stream.audio(Buffer.alloc(480));
+    const playable = await preparing;
+    stream.usage(10, 50);
+    stream.end();
+    await playable.done;
+    assert.ok("file" in (await synthesizer.source(playable.key)));
 });

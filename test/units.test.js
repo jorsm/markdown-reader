@@ -1,6 +1,9 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { contextFor, renderDocument, splitSentences, speakCode } = require("../out/text/units.js");
+const { MAX_BLOCK_CHARS, renderDocument, splitSentences, speakCode } = require("../out/text/units.js");
+
+/** Sentence-boundary tests read one sentence per unit: a block limit of one character keeps every sentence apart. */
+const SENTENCES = 1;
 
 const DOC = `---
 id: "0001"
@@ -37,7 +40,7 @@ test("locale sentence boundaries retain common abbreviations", () => {
 });
 
 test("code spans with punctuation and multiple backticks stay in one sentence", () => {
-    const { html, units } = renderDocument("Use ``a.b. Next `value` `` now. Then continue.", "en");
+    const { html, units } = renderDocument("Use ``a.b. Next `value` `` now. Then continue.", "en", SENTENCES);
     assert.deepEqual(
         units.map((unit) => unit.spoken),
         [
@@ -49,7 +52,7 @@ test("code spans with punctuation and multiple backticks stay in one sentence", 
 });
 
 test("formatting and links that span sentences render as balanced markup and speak only labels", () => {
-    const { html, units } = renderDocument("**Read this first. Then [read *this. And this*](https://example.org/a.b).** Finish.", "en");
+    const { html, units } = renderDocument("**Read this first. Then [read *this. And this*](https://example.org/a.b).** Finish.", "en", SENTENCES);
     assert.deepEqual(
         units.map((unit) => unit.spoken),
         [
@@ -66,7 +69,7 @@ test("formatting and links that span sentences render as balanced markup and spe
 });
 
 test("reference links stay resolved in sentences, headings and table cells without speaking their URL", () => {
-    const { html, units } = renderDocument('# [Heading][ref]\n\n[First sentence. Second sentence.][ref]\n\n| Label |\n| --- |\n| [Table label][ref] |\n\n[ref]: https://example.org/private.target "Reference title"\n', "en");
+    const { html, units } = renderDocument('# [Heading][ref]\n\n[First sentence. Second sentence.][ref]\n\n| Label |\n| --- |\n| [Table label][ref] |\n\n[ref]: https://example.org/private.target "Reference title"\n', "en", SENTENCES);
     assert.deepEqual(
         units.map((unit) => unit.spoken),
         [
@@ -83,7 +86,7 @@ test("reference links stay resolved in sentences, headings and table cells witho
 
 test("sentence wrappers retain images, escaped markup, hard breaks and source lines", () => {
     const source = "![before](before.png) **First.\nSecond.**  \nThird &amp; \\*literal\\*. ![after](after.png)";
-    const { html, units } = renderDocument(source, "en");
+    const { html, units } = renderDocument(source, "en", SENTENCES);
     assert.deepEqual(
         units.map((unit) => unit.spoken),
         [
@@ -108,7 +111,7 @@ test("sentence wrappers retain images, escaped markup, hard breaks and source li
 
 test("sentence boundaries work with punctuation that has no following space", () => {
     assert.deepEqual(
-        renderDocument("一つ目です。二つ目です！", "ja").units.map((unit) => unit.spoken),
+        renderDocument("一つ目です。二つ目です！", "ja", SENTENCES).units.map((unit) => unit.spoken),
         [
             "一つ目です。",
             "二つ目です！",
@@ -121,7 +124,7 @@ test("source jumps account for newlines hidden inside code spans and link destin
         "Before `code\nwith newline`.\nNext sentence.",
         "[Before](\nhttps://example.org).\nNext sentence.",
     ]) {
-        const { units } = renderDocument(source, "en");
+        const { units } = renderDocument(source, "en", SENTENCES);
         const next = units.find((unit) => unit.spoken === "Next sentence.");
         assert.equal(next.line, 2);
         assert.equal(source.split("\n")[next.line], next.spoken);
@@ -205,26 +208,55 @@ test("editing one sentence leaves the ids of the others unchanged, so their audi
     assert.equal(changed.length, 1);
 });
 
-test("synthesis context stays within Inworld's limits: 5 previous units, same section", () => {
-    const text = `# A\n\n${Array.from({ length: 9 }, (_, i) => `Sentence number ${i + 1} is here.`).join(" ")}\n\n# B\n\nFirst of B.`;
-    const { units } = renderDocument(text, "en");
-    const last = units.find((u) => u.spoken === "Sentence number 9 is here.");
+test("a paragraph and a list item are one unit and one span each, so the engine reads the whole thought in one request", () => {
+    const { html, units } = renderDocument("Cosa risponde l'agente. Quale foglio vale lo decide l'amministrazione. Qui si caricano tutti.\n\n- First item. Still the first item.\n- Second item.\n", "it");
     assert.deepEqual(
-        contextFor(units, last),
+        units.map((unit) => [
+            unit.kind,
+            unit.spoken,
+        ]),
         [
-            4,
-            5,
-            6,
-            7,
-            8,
-        ].map((n) => `Sentence number ${n} is here.`),
+            [
+                "block",
+                "Cosa risponde l'agente. Quale foglio vale lo decide l'amministrazione. Qui si caricano tutti.",
+            ],
+            [
+                "block",
+                "First item. Still the first item.",
+            ],
+            [
+                "block",
+                "Second item.",
+            ],
+        ],
     );
+    assert.equal(html.match(/class="u"/g).length, 3);
+});
+
+test("a paragraph longer than the block limit is split only between sentences, each part within the limit", () => {
+    const sentence = (n) => `Sentence ${n} ${"word ".repeat(40).trim()}.`;
+    const text = Array.from({ length: 12 }, (_, i) => sentence(i + 1)).join(" ");
+    assert.ok(text.length > 2 * MAX_BLOCK_CHARS);
+    const { units } = renderDocument(text, "en");
+    assert.ok(units.length >= 3);
+    for (const unit of units) {
+        assert.ok(unit.spoken.length <= MAX_BLOCK_CHARS, `a part of ${unit.spoken.length} characters is over the limit`);
+        assert.match(unit.spoken, /^Sentence \d+ .*\.$/, "a part starts or ends inside a sentence");
+    }
+    assert.equal(units.map((unit) => unit.spoken).join(" "), text);
+});
+
+test("a sentence longer than the block limit stays whole rather than being cut", () => {
+    // Capitalized: the sentence segmenter does not break before a lowercase word.
+    const long = `Long ${"word ".repeat(300).trim()}.`;
+    const { units } = renderDocument(`Short one. ${long} Short two.`, "en");
     assert.deepEqual(
-        contextFor(
-            units,
-            units.find((u) => u.spoken === "First of B."),
-        ),
-        ["B"],
+        units.map((unit) => unit.spoken),
+        [
+            "Short one.",
+            long,
+            "Short two.",
+        ],
     );
 });
 

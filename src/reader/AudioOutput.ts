@@ -1,12 +1,10 @@
-import { readFile } from "node:fs/promises";
-
 /** How a {@link AudioOutput.play} call ended: the audio finished, or {@link AudioOutput.stop} cut it short. */
 export type PlayResult = "ended" | "stopped";
 
 /** Where audio is heard. The reader's sequencer drives one of these and does not care which. */
 export interface AudioOutput {
-    /** Plays a file to its end ("ended"), or until `stop` ("stopped"); rejects if it can't play. */
-    play(file: string, speed: number): Promise<PlayResult>;
+    /** Plays the audio at `url` (the local audio server) to its end ("ended"), or until `stop` ("stopped"); rejects if it can't play. */
+    play(url: string, speed: number): Promise<PlayResult>;
     /** Pauses the unit playing now; `play` stays pending until it is resumed and ends, or is stopped. */
     pause(): void;
     /** Resumes a paused unit. */
@@ -16,8 +14,8 @@ export interface AudioOutput {
 }
 
 /**
- * Plays through the panel's audio element: the extension sends the bytes, the panel plays them from a
- * Blob URL and reports back when the unit ends or fails. The default output on every platform.
+ * Plays through the panel's audio element: the extension sends the unit's URL on the local audio server, the panel
+ * plays it while it streams and reports back when the unit ends or fails. The default output on every platform.
  */
 export class WebviewOutput implements AudioOutput {
     private token = 0;
@@ -26,16 +24,11 @@ export class WebviewOutput implements AudioOutput {
 
     constructor(private readonly post: (message: unknown) => Thenable<boolean>) {}
 
-    async play(file: string, speed: number): Promise<PlayResult> {
+    async play(url: string, speed: number): Promise<PlayResult> {
         this.stop();
         const token = this.token;
-        const data = new Uint8Array(await readFile(file));
-        if (token !== this.token) {
-            // Stopped while the file was read.
-            return "stopped";
-        }
         const done = new Promise<PlayResult>((resolve, reject) => (this.pending = { token, resolve, reject }));
-        await this.post({ type: "play", token, data, speed, paused: this.paused });
+        await this.post({ type: "play", token, url, speed, paused: this.paused });
         return done;
     }
 

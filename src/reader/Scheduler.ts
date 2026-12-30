@@ -1,9 +1,15 @@
-interface Entry {
-    promise: Promise<string>;
-    resolve: (file: string) => void;
+/** What preparing a unit gives: something to play as soon as `run` resolves, and when its preparation ends. */
+export interface Prepared {
+    /** Settles when preparing is over (the stream ended); until then the unit holds its slot. */
+    done: Promise<void>;
+}
+
+interface Entry<T extends Prepared> {
+    promise: Promise<T>;
+    resolve: (value: T) => void;
     reject: (error: unknown) => void;
     controller: AbortController;
-    state: "queued" | "running" | "done";
+    state: "queued" | "running" | "playable" | "done";
 }
 
 /** Rejects the promise of a unit that is no longer wanted, so nothing waits on it forever. */
@@ -15,16 +21,17 @@ export class NotWantedError extends Error {
 }
 
 /**
- * Prepares the audio of the units the player needs next, at most `concurrency` at a time, in order.
- * Each unit has one promise of its audio file. A new `want` list replaces the queue: units no longer
- * wanted are aborted and their promises rejected; a unit that failed is retried when wanted again.
+ * Prepares the units the player needs next, at most `concurrency` at a time, in order. A unit is playable once `run`
+ * resolves (its first audio arrived) and keeps its slot until its `done` settles (the stream ended), so streams are
+ * what is limited. A new `want` list replaces the queue: units no longer wanted are aborted and their promises
+ * rejected; a unit that failed is retried when wanted again.
  */
-export class Scheduler {
-    private readonly entries = new Map<string, Entry>();
+export class Scheduler<T extends Prepared> {
+    private readonly entries = new Map<string, Entry<T>>();
 
     constructor(
         private readonly concurrency: () => number,
-        private readonly run: (id: string, signal: AbortSignal) => Promise<string>,
+        private readonly run: (id: string, signal: AbortSignal) => Promise<T>,
     ) {}
 
     /** Sets the window of units to prepare, in playing order: drops units outside it and queues new ones. */
@@ -40,24 +47,25 @@ export class Scheduler {
         }
         for (const id of ids) {
             if (!this.entries.has(id)) {
-                this.entries.set(id, newEntry());
+                this.entries.set(id, newEntry<T>());
             }
         }
         this.pump(ids);
     }
 
-    /** The audio file of a wanted unit; rejects if preparing it fails or it stops being wanted. */
-    ready(id: string): Promise<string> {
+    /** The unit once it can play; rejects if preparing it fails before that, or it stops being wanted. */
+    ready(id: string): Promise<T> {
         const entry = this.entries.get(id);
         return entry ? entry.promise : Promise.reject(new NotWantedError());
     }
 
-    /** True when the unit's audio is prepared, so playing it needs no wait. */
+    /** True when the unit can play without waiting. */
     isReady(id: string): boolean {
-        return this.entries.get(id)?.state === "done";
+        const state = this.entries.get(id)?.state;
+        return state === "playable" || state === "done";
     }
 
-    /** Forgets one unit, so the next `want` prepares it again (its file was deleted). */
+    /** Forgets one unit, so the next `want` prepares it again (its audio was deleted, or its stream failed). */
     forget(id: string): void {
         const entry = this.entries.get(id);
         if (entry) {
@@ -65,7 +73,7 @@ export class Scheduler {
         }
     }
 
-    /** Forgets everything, e.g. after the voice, language or model changed. */
+    /** Forgets everything, e.g. after the voice, language, model or style changed. */
     reset(): void {
         for (const [
             id,
@@ -75,16 +83,16 @@ export class Scheduler {
         }
     }
 
-    private drop(id: string, entry: Entry): void {
+    private drop(id: string, entry: Entry<T>): void {
         entry.controller.abort();
         entry.reject(new NotWantedError());
         this.entries.delete(id);
     }
 
     private pump(order: string[] = [...this.entries.keys()]): void {
-        let running = [...this.entries.values()].filter((e) => e.state === "running").length;
+        let busy = [...this.entries.values()].filter((e) => e.state === "running" || e.state === "playable").length;
         for (const id of order) {
-            if (running >= this.concurrency()) {
+            if (busy >= this.concurrency()) {
                 return;
             }
             const entry = this.entries.get(id);
@@ -92,29 +100,35 @@ export class Scheduler {
                 continue;
             }
             entry.state = "running";
-            running++;
-            this.run(id, entry.controller.signal).then(
-                (file) => {
-                    entry.state = "done";
-                    entry.resolve(file);
-                    this.pump();
-                },
-                (error: unknown) => {
-                    if (this.entries.get(id) === entry) {
-                        this.entries.delete(id);
+            busy++;
+            const failed = (error: unknown) => {
+                if (this.entries.get(id) === entry) {
+                    this.entries.delete(id);
+                }
+                entry.reject(error);
+                this.pump();
+            };
+            this.run(id, entry.controller.signal).then((prepared) => {
+                if (entry.state !== "running") {
+                    return;
+                }
+                entry.state = "playable";
+                entry.resolve(prepared);
+                prepared.done.then(() => {
+                    if (entry.state === "playable") {
+                        entry.state = "done";
                     }
-                    entry.reject(error);
                     this.pump();
-                },
-            );
+                }, failed);
+            }, failed);
         }
     }
 }
 
-function newEntry(): Entry {
-    let resolve!: (file: string) => void;
+function newEntry<T>(): Entry<T & Prepared> {
+    let resolve!: (value: T & Prepared) => void;
     let reject!: (error: unknown) => void;
-    const promise = new Promise<string>((res, rej) => {
+    const promise = new Promise<T & Prepared>((res, rej) => {
         resolve = res;
         reject = rej;
     });

@@ -1,7 +1,7 @@
 {
     "name": "markdown-reader",
     "displayName": "Markdown Reader",
-    "description": "Listen to a Markdown file while you follow it with your eyes: click a sentence and it is read aloud from there, highlighted as it goes.",
+    "description": "Listen to a Markdown file while you follow it with your eyes: click a paragraph and it is read aloud from there, highlighted as it goes.",
     "publisher": "jorsm",
     "version": "0.0.1",
     "private": true,
@@ -30,8 +30,8 @@
                 "icon": "$(unmute)"
             },
             {
-                "command": "markdownReader.setApiKey",
-                "title": "Set API Key",
+                "command": "markdownReader.chooseServiceAccount",
+                "title": "Choose Service Account File",
                 "category": "Markdown Reader"
             },
             {
@@ -62,15 +62,41 @@
                 "markdownReader.model": {
                     "type": "string",
                     "enum": [
-                        "inworld-tts-2-flash",
-                        "inworld-tts-2"
+                        "gemini-3.8-flash-lite-tts",
+                        "gemini-3.8-flash-tts"
                     ],
                     "enumDescriptions": [
-                        "Fastest and cheapest (default).",
-                        "Higher quality, slower and more expensive."
+                        "Gemini 3.8 Flash-Lite TTS: first sound sooner, cheaper (default).",
+                        "Gemini 3.8 Flash TTS: better voice quality, slower and more expensive."
                     ],
-                    "default": "inworld-tts-2-flash",
-                    "description": "Inworld TTS model used to read documents."
+                    "default": "gemini-3.8-flash-lite-tts",
+                    "description": "Gemini TTS model used to read documents, on Vertex AI."
+                },
+                "markdownReader.serviceAccountFile": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Path on this computer to the JSON key of a Google Cloud service account with the Vertex AI User role. Its project is billed for speech. Use the command \"Markdown Reader: Choose Service Account File\" to pick it."
+                },
+                "markdownReader.location": {
+                    "type": "string",
+                    "enum": [
+                        "global",
+                        "eu",
+                        "us"
+                    ],
+                    "enumDescriptions": [
+                        "Vertex AI's global endpoint (default).",
+                        "The EU multi-region endpoint: in December 2026 its first audio came about 100 ms sooner from Italy; its TTS price was not published.",
+                        "The US multi-region endpoint."
+                    ],
+                    "default": "global",
+                    "description": "Vertex AI endpoint for speech requests."
+                },
+                "markdownReader.style": {
+                    "type": "string",
+                    "default": "Calm technical narrator reading specifications aloud: neutral and steady, fairly brisk, clear on terms, names and numbers, no dramatic emphasis.",
+                    "editPresentation": "multilineText",
+                    "description": "How the voice reads: sent with every request apart from the text, never spoken. Changing it makes new audio, billed again. Also editable in the reader's Style section."
                 },
                 "markdownReader.audioOutput": {
                     "type": "string",
@@ -87,31 +113,50 @@
                     "default": "webview",
                     "description": "Where audio is played. Reload the window after changing it."
                 },
-                "markdownReader.pricePerMillionCharacters": {
+                "markdownReader.pricePerMillionTokens": {
                     "type": "object",
                     "additionalProperties": {
-                        "type": "number",
-                        "minimum": 0
+                        "type": "object",
+                        "properties": {
+                            "input": {
+                                "type": "number",
+                                "minimum": 0
+                            },
+                            "output": {
+                                "type": "number",
+                                "minimum": 0
+                            }
+                        },
+                        "required": [
+                            "input",
+                            "output"
+                        ]
                     },
                     "default": {
-                        "inworld-tts-2-flash": 15,
-                        "inworld-tts-2": 25
+                        "gemini-3.8-flash-lite-tts": {
+                            "input": 1,
+                            "output": 12
+                        },
+                        "gemini-3.8-flash-tts": {
+                            "input": 1,
+                            "output": 18
+                        }
                     },
-                    "description": "USD per million billed characters, per model, used to estimate spend. Inworld's on-demand list prices on 21 Oct 2026; correct them if your plan or the prices change."
+                    "description": "USD per million tokens, per model: input is the text sent, output the audio returned. Defaults are the Vertex AI list prices from 1 January 2027; correct them if the prices change."
                 },
                 "markdownReader.lookahead": {
                     "type": "integer",
                     "default": 6,
                     "minimum": 1,
                     "maximum": 30,
-                    "description": "How many units ahead of the playing one are prepared."
+                    "description": "How many units (paragraphs, headings, table rows) ahead of the playing one are prepared."
                 },
                 "markdownReader.concurrency": {
                     "type": "integer",
-                    "default": 3,
+                    "default": 2,
                     "minimum": 1,
                     "maximum": 8,
-                    "description": "How many synthesis requests run at the same time."
+                    "description": "How many speech requests stream at the same time."
                 }
             }
         }

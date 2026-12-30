@@ -1,14 +1,17 @@
 import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
 import type { Telemetry } from "../telemetry/Telemetry";
-import { contextFor, renderDocument, type Unit } from "../text/units";
-import { InworldError, type InworldClient, type Voice } from "../tts/InworldClient";
+import { renderDocument, type Unit } from "../text/units";
+import { DEFAULT_MODEL, MODELS, ServiceAccountError, VertexError } from "../tts/VertexClient";
+import type { AudioServer } from "./AudioServer";
 import { WebviewOutput, type AudioOutput } from "./AudioOutput";
 import { PlaybackCoordinator } from "./PlaybackCoordinator";
 import { NotWantedError, Scheduler } from "./Scheduler";
-import { errorMessage, exists, type Synthesizer } from "./Synthesizer";
+import { errorMessage, type Playable, type Synthesizer } from "./Synthesizer";
 
-/** Inworld's tier-1 languages, English first. */
+export { MODELS };
+
+/** Languages of the text rules (sentence splitting, words for symbols in code), English first. The engine detects the spoken language itself. */
 export const LANGUAGES: Record<string, string> = {
     en: "English",
     it: "Italiano",
@@ -27,14 +30,49 @@ export const LANGUAGES: Record<string, string> = {
     ko: "한국어",
 };
 
-/** The models of the `markdownReader.model` setting, as the toolbar names them. */
-export const MODELS: Record<string, string> = { "inworld-tts-2-flash": "Flash", "inworld-tts-2": "TTS-2" };
+/** Gemini's 30 prebuilt voices with the trait its documentation gives each; every voice speaks every language. */
+export const VOICES: Record<string, string> = {
+    Achernar: "Soft",
+    Achird: "Friendly",
+    Algenib: "Gravelly",
+    Algieba: "Smooth",
+    Alnilam: "Firm",
+    Aoede: "Breezy",
+    Autonoe: "Bright",
+    Callirrhoe: "Easy-going",
+    Charon: "Informative",
+    Despina: "Smooth",
+    Enceladus: "Breathy",
+    Erinome: "Clear",
+    Fenrir: "Excitable",
+    Gacrux: "Mature",
+    Iapetus: "Clear",
+    Kore: "Firm",
+    Laomedeia: "Upbeat",
+    Leda: "Youthful",
+    Orus: "Firm",
+    Puck: "Upbeat",
+    Pulcherrima: "Forward",
+    Rasalgethi: "Informative",
+    Sadachbia: "Lively",
+    Sadaltager: "Knowledgeable",
+    Schedar: "Even",
+    Sulafat: "Warm",
+    Umbriel: "Easy-going",
+    Vindemiatrix: "Gentle",
+    Zephyr: "Bright",
+    Zubenelgenubi: "Casual",
+};
 
-const DEFAULT_VOICES: Record<string, string> = { en: "Jason", it: "Orietta" };
+/** The voice before the owner picks one, for every language. */
+export const DEFAULT_VOICE = "Algieba";
+
+/** The style before the owner edits it: a delivery for specifications and technical documentation. Same as the `markdownReader.style` default. */
+export const DEFAULT_STYLE = "Calm technical narrator reading specifications aloud: neutral and steady, fairly brisk, clear on terms, names and numbers, no dramatic emphasis.";
 /** The speed range and step of the toolbar slider, and the speed before the owner picks one. */
 const SPEED = { min: 0.75, max: 3, step: 0.05, initial: 1.5 };
 /** Silence after each kind of unit at 1×, in milliseconds; divided by the speed. */
-const PAUSE_MS: Record<string, number> = { heading: 650, sentence: 280, row: 200 };
+const PAUSE_MS: Record<string, number> = { heading: 650, block: 400, row: 200 };
 
 type PlaybackState = "stopped" | "playing" | "paused";
 
@@ -53,11 +91,10 @@ export class ReaderPanel {
 
     private units: Unit[] = [];
     private byId = new Map<string, Unit>();
-    private voices: Voice[] | undefined;
     private lastError: string | undefined;
     private choice: Choice;
     private readonly panel: vscode.WebviewPanel;
-    private readonly scheduler: Scheduler;
+    private readonly scheduler: Scheduler<Playable>;
     private readonly output: AudioOutput;
     private readonly webviewOutput: WebviewOutput | undefined;
     private readonly disposables: vscode.Disposable[] = [];
@@ -80,23 +117,13 @@ export class ReaderPanel {
         ReaderPanel.panels.set(document.uri.toString(), new ReaderPanel(context, document, deps));
     }
 
-    /** Reloads voice choices after a new API key has been accepted, including panels whose first voice request failed. */
-    static async refreshVoices(): Promise<void> {
-        await Promise.all(
-            [...ReaderPanel.panels.values()].map((panel) => {
-                panel.voices = undefined;
-                return panel.sendVoices();
-            }),
-        );
-    }
-
     private constructor(
         private readonly context: vscode.ExtensionContext,
         private document: vscode.TextDocument,
         private readonly deps: Deps,
     ) {
         this.speed = context.globalState.get<number>("markdownReader.speed") ?? SPEED.initial;
-        this.choice = context.workspaceState.get<Choice>(choiceKey(document)) ?? context.globalState.get<Choice>("markdownReader.lastChoice") ?? { language: "en", voice: DEFAULT_VOICES.en! };
+        this.choice = context.workspaceState.get<Choice>(choiceKey(document)) ?? context.globalState.get<Choice>("markdownReader.lastChoice") ?? { language: "en", voice: DEFAULT_VOICE };
         this.panel = vscode.window.createWebviewPanel(
             "markdownReader",
             `Read: ${vscode.workspace.asRelativePath(document.uri)}`,
@@ -107,7 +134,7 @@ export class ReaderPanel {
         this.webviewOutput = deps.player ? undefined : new WebviewOutput((m) => this.post(m));
         this.output = deps.player ?? this.webviewOutput!;
         this.scheduler = new Scheduler(
-            () => config().get<number>("concurrency", 3),
+            () => config().get<number>("concurrency", 2),
             (id, signal) => this.prepare(id, signal),
         );
         this.panel.webview.html = this.html();
@@ -169,6 +196,9 @@ export class ReaderPanel {
                 this.render();
                 await this.sendVoices();
                 break;
+            case "style":
+                await this.saveStyle(typeof message.value === "string" ? message.value : undefined);
+                break;
             case "start":
                 void this.playFrom(String(message.id));
                 break;
@@ -215,39 +245,26 @@ export class ReaderPanel {
                     ] as const,
             ),
         );
-        void this.post({ type: "render", html, units: units.map(({ id, line }) => ({ id, line })), choice: this.choice, languages: LANGUAGES, models: MODELS, model: model(), speed: this.speed, spend: this.spend() });
+        void this.post({ type: "render", html, units: units.map(({ id, line }) => ({ id, line })), choice: this.choice, languages: LANGUAGES, models: MODELS, model: model(), speed: this.speed, spend: this.spend(), style: style(), defaultStyle: DEFAULT_STYLE });
     }
 
     private async sendVoices(): Promise<void> {
-        if (!(await this.loadVoices())) {
-            return;
-        }
-        this.choice = { ...this.choice, voice: this.pickVoice(this.choice.language, this.choice.voice) };
-        const voices = this.voicesFor(this.choice.language).map(({ voiceId, displayName, description }) => ({ voiceId, displayName, description }));
+        this.choice = { ...this.choice, voice: pickVoice(this.choice.voice) };
+        const voices = Object.entries(VOICES).map(
+            ([
+                voiceId,
+                trait,
+            ]) => ({ voiceId, displayName: voiceId, description: trait }),
+        );
         await this.post({ type: "voices", choice: this.choice, voices });
     }
 
-    private async loadVoices(): Promise<boolean> {
-        try {
-            this.voices ??= await this.deps.client.listVoices();
-            return true;
-        } catch (error) {
-            this.notifyError(error);
-            return false;
-        }
-    }
-
-    private voicesFor(language: string): Voice[] {
-        return (this.voices ?? []).filter((v) => v.languages.some((l) => l.startsWith(language)));
-    }
-
-    /** `wanted` if it speaks `language`, else the language's default voice, else its first one. Never empty. */
-    private pickVoice(language: string, wanted: string): string {
-        const available = this.voicesFor(language);
-        if (!available.length) {
-            return wanted || DEFAULT_VOICES[language] || this.choice.voice;
-        }
-        return (available.find((v) => v.voiceId === wanted) ?? available.find((v) => v.voiceId === DEFAULT_VOICES[language]) ?? available[0]!).voiceId;
+    /** Saves the style for every panel (undefined restores the default) and drops this panel's prepared units; cached audio of other styles stays. */
+    private async saveStyle(value: string | undefined): Promise<void> {
+        this.resetPlayback();
+        const trimmed = value?.trim();
+        await config().update("style", trimmed && trimmed !== DEFAULT_STYLE ? trimmed : undefined, vscode.ConfigurationTarget.Global);
+        await this.post({ type: "style", style: style() });
     }
 
     /** Updates the global model preference and resets this panel; other open panels keep their prepared audio. */
@@ -258,8 +275,7 @@ export class ReaderPanel {
 
     private async choose(next: Choice): Promise<void> {
         const languageChanged = next.language !== this.choice.language;
-        await this.loadVoices();
-        this.choice = { language: next.language, voice: this.pickVoice(next.language, next.voice) };
+        this.choice = { language: next.language, voice: pickVoice(next.voice || this.choice.voice) };
         this.resetPlayback();
         await this.context.workspaceState.update(choiceKey(this.document), this.choice);
         await this.context.globalState.update("markdownReader.lastChoice", this.choice);
@@ -269,30 +285,33 @@ export class ReaderPanel {
         await this.sendVoices();
     }
 
-    /** Synthesizes one unit (or takes it from the cache) for the scheduler. */
-    private async prepare(id: string, signal: AbortSignal): Promise<string> {
+    /** Makes one unit playable for the scheduler: from the cache, or once its stream's first audio has arrived. */
+    private async prepare(id: string, signal: AbortSignal): Promise<Playable> {
         const unit = this.byId.get(id);
         if (!unit) {
             throw new NotWantedError();
         }
+        const failed = (error: unknown) => {
+            if (!signal.aborted) {
+                this.notifyError(error);
+            }
+        };
         try {
-            const file = await this.deps.synthesizer.ensure(
+            const playable = await this.deps.synthesizer.prepare(
                 {
                     text: unit.spoken,
-                    voiceId: this.choice.voice,
-                    modelId: model(),
+                    voice: this.choice.voice,
+                    model: model(),
+                    style: style(),
                     language: this.choice.language,
-                    context: contextFor(this.units, unit),
                     doc: vscode.workspace.asRelativePath(this.document.uri),
                 },
                 signal,
             );
-            void this.post({ type: "spend", spend: this.spend() });
-            return file;
+            playable.done.then(() => void this.post({ type: "spend", spend: this.spend() }), failed);
+            return playable;
         } catch (error) {
-            if (!signal.aborted) {
-                this.notifyError(error);
-            }
+            failed(error);
             throw error;
         }
     }
@@ -316,8 +335,8 @@ export class ReaderPanel {
                 if (!cached) {
                     void this.post({ type: "waiting" });
                 }
-                const file = await this.scheduler.ready(unit.id);
-                if (!(await exists(file))) {
+                const playable = await this.scheduler.ready(unit.id);
+                if (!(await this.deps.synthesizer.source(playable.key))) {
                     // The cache was cleared, perhaps from another window: prepare this unit again.
                     this.scheduler.forget(unit.id);
                     continue;
@@ -332,7 +351,7 @@ export class ReaderPanel {
                     stalls++;
                     this.deps.telemetry.record({ type: "stall", waitMs: Math.round(performance.now() - waitStart), speed: this.speed });
                 }
-                if ((await this.output.play(file, this.speed)) === "stopped") {
+                if ((await this.output.play(this.deps.server.url(playable.key), this.speed)) === "stopped") {
                     return;
                 }
                 played++;
@@ -417,11 +436,15 @@ export class ReaderPanel {
             return;
         }
         this.lastError = message;
-        const keyRejected = error instanceof InworldError && (error.status === 401 || error.status === 403);
-        void vscode.window.showErrorMessage(`Markdown Reader: ${message}`, ...(keyRejected ? ["Set API Key"] : [])).then((choice) => {
+        const accountProblem = error instanceof ServiceAccountError || (error instanceof VertexError && (error.status === 401 || error.status === 403));
+        if (accountProblem) {
+            // Every prepared unit would fail the same way: stop instead of repeating the request.
+            this.stopPlayback();
+        }
+        void vscode.window.showErrorMessage(`Markdown Reader: ${message}`, ...(accountProblem ? [CHOOSE_ACCOUNT] : [])).then((choice) => {
             this.lastError = undefined;
-            if (choice === "Set API Key") {
-                void vscode.commands.executeCommand("markdownReader.setApiKey");
+            if (choice === CHOOSE_ACCOUNT) {
+                void vscode.commands.executeCommand("markdownReader.chooseServiceAccount");
             }
         });
     }
@@ -453,7 +476,7 @@ export class ReaderPanel {
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; img-src ${webview.cspSource} https: data:; media-src blob:; script-src 'nonce-${nonce}';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; img-src ${webview.cspSource} https: data:; media-src ${this.deps.server.origin}; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="${media("reader.css")}">
 </head>
@@ -486,13 +509,22 @@ export class ReaderPanel {
     <div class="voice-controls">
       <div class="picker"><label class="control-label" for="language">Language</label><span class="select-control"><select id="language" title="Language"></select></span></div>
       <div class="picker voice-picker"><label class="control-label" for="voice">Voice</label><span class="select-control"><select id="voice" title="Voice"></select></span></div>
-      <div class="picker model-picker"><label class="control-label" for="model">Model</label><span class="select-control"><select id="model" title="Inworld model: Flash is faster and cheaper, TTS-2 sounds better"></select></span></div>
+      <div class="picker model-picker"><label class="control-label" for="model">Model</label><span class="select-control"><select id="model" title="Gemini TTS model: Flash-Lite starts sooner and costs less, Flash sounds better"></select></span></div>
     </div>
   </div>
   <div class="toolbar-meta">
     <span id="status" role="status"></span>
-    <span id="spend" title="Estimated Inworld spend: current session and calendar month"></span>
+    <span id="spend" title="Estimated Vertex AI spend: current session and calendar month"></span>
   </div>
+  <details id="styleSection" class="style-section">
+    <summary>Style</summary>
+    <label class="control-label" for="style">How the voice reads, sent with every request and never spoken</label>
+    <textarea id="style" rows="3" spellcheck="false"></textarea>
+    <div class="style-actions">
+      <button id="saveStyle" type="button">Save style</button>
+      <button id="resetStyle" type="button" class="secondary">Reset</button>
+    </div>
+  </details>
 </header>
 <main id="doc"></main>
 <script nonce="${nonce}" src="${media("reader.js")}"></script>
@@ -503,11 +535,23 @@ export class ReaderPanel {
 
 /** What every panel shares, built once at activation. */
 export interface Deps {
-    client: InworldClient;
     /** Explicitly selected ffplay, or undefined for each panel's default webview audio. */
     player: AudioOutput | undefined;
     synthesizer: Synthesizer;
     telemetry: Telemetry;
+    /** Where both outputs fetch unit audio, while it streams or from the cache. */
+    server: AudioServer;
+}
+
+const CHOOSE_ACCOUNT = "Choose Service Account File";
+
+/** `wanted` if it is a known voice, else the default. */
+function pickVoice(wanted: string): string {
+    return wanted in VOICES ? wanted : DEFAULT_VOICE;
+}
+
+function style(): string {
+    return config().get<string>("style", DEFAULT_STYLE);
 }
 
 function config(): vscode.WorkspaceConfiguration {
@@ -515,7 +559,8 @@ function config(): vscode.WorkspaceConfiguration {
 }
 
 function model(): string {
-    return config().get<string>("model", "inworld-tts-2-flash");
+    const value = config().get<string>("model", DEFAULT_MODEL);
+    return value in MODELS ? value : DEFAULT_MODEL;
 }
 
 function choiceKey(document: vscode.TextDocument): string {

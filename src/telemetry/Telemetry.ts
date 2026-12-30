@@ -12,9 +12,13 @@ export type TelemetryEvent =
           /** Workspace-relative path of the document; its content is never recorded. */
           doc: string;
           charsSent: number;
-          charsBilled: number;
+          /** The engine's own count: text tokens in, audio tokens out. */
+          inputTokens: number;
+          outputTokens: number;
           costUsd: number;
           cacheHit: boolean;
+          /** From the request to its first audio chunk, when playback can start. */
+          firstAudioMs: number;
           totalMs: number;
           audioMs: number;
           error?: string;
@@ -23,9 +27,8 @@ export type TelemetryEvent =
     | { type: "stall"; waitMs: number; speed: number }
     | { type: "session_end"; unitsPlayed: number; stalls: number; speed: number };
 
-/** Spend over some period: what Inworld billed, its estimated cost, and how many requests the cache saved. */
+/** Spend over some period: its estimated cost, how many requests were billed and how many the cache saved. */
 export interface SpendTotals {
-    charsBilled: number;
     costUsd: number;
     requests: number;
     cacheHits: number;
@@ -96,8 +99,8 @@ export class Telemetry {
         return totals;
     }
 
-    private addSpend(date: string, model: string, event: { charsBilled: number; costUsd: number; cacheHit: boolean }): void {
-        const delta: SpendTotals = { charsBilled: event.charsBilled, costUsd: event.costUsd, requests: event.cacheHit ? 0 : 1, cacheHits: event.cacheHit ? 1 : 0 };
+    private addSpend(date: string, model: string, event: { costUsd: number; cacheHit: boolean }): void {
+        const delta: SpendTotals = { costUsd: event.costUsd, requests: event.cacheHit ? 0 : 1, cacheHits: event.cacheHit ? 1 : 0 };
         const file = `${date}.${this.writer}.jsonl`;
         const line = `${JSON.stringify({ model, ...delta })}\n`;
         appendFileSync(join(this.usageDir, file), line);
@@ -157,8 +160,8 @@ function isSpendEntry(value: unknown): value is SpendTotals {
     const entry = value as Record<string, unknown>;
     return (
         typeof entry.model === "string" &&
+        // Inworld-era records also carry `charsBilled`; only the fields every record has are needed.
         [
-            "charsBilled",
             "costUsd",
             "requests",
             "cacheHits",
@@ -166,9 +169,16 @@ function isSpendEntry(value: unknown): value is SpendTotals {
     );
 }
 
-/** Estimated cost in USD of `charsBilled` characters on `model`, at the configured price per million. */
-export function costUsd(charsBilled: number, model: string, pricePerMillion: Record<string, number>): number {
-    return (charsBilled * (pricePerMillion[model] ?? 0)) / 1_000_000;
+/** USD per million tokens of one model: text sent and audio returned are priced apart. */
+export interface TokenPrice {
+    input: number;
+    output: number;
+}
+
+/** Estimated cost in USD of a request's tokens on `model`, at the configured prices per million; 0 for an unpriced model. */
+export function costUsd(usage: { inputTokens: number; outputTokens: number }, model: string, prices: Record<string, TokenPrice>): number {
+    const price = prices[model];
+    return price ? (usage.inputTokens * price.input + usage.outputTokens * price.output) / 1_000_000 : 0;
 }
 
 function day(date: Date): string {
@@ -176,11 +186,10 @@ function day(date: Date): string {
 }
 
 function emptyTotals(): SpendTotals {
-    return { charsBilled: 0, costUsd: 0, requests: 0, cacheHits: 0 };
+    return { costUsd: 0, requests: 0, cacheHits: 0 };
 }
 
 function addTotals(into: SpendTotals, add: SpendTotals): void {
-    into.charsBilled += add.charsBilled;
     into.costUsd += add.costUsd;
     into.requests += add.requests;
     into.cacheHits += add.cacheHits;

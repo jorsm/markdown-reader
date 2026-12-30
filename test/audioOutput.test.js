@@ -1,16 +1,11 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdtempSync, readFileSync, writeFileSync } = require("node:fs");
+const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
-const { tmpdir } = require("node:os");
 const { runInNewContext } = require("node:vm");
 const { WebviewOutput } = require("../out/reader/AudioOutput.js");
 
-function audioFile() {
-    const file = join(mkdtempSync(join(tmpdir(), "markdown-reader-")), "unit.mp3");
-    writeFileSync(file, "ID3 fake audio");
-    return file;
-}
+const URL_OF_UNIT = "http://127.0.0.1:41234/secret/unit.wav";
 
 /** Resolves with the promise's result, or "pending" if it has not settled within 50 ms. */
 async function settled(promise) {
@@ -22,67 +17,68 @@ async function settled(promise) {
     ]).finally(() => clearTimeout(timer));
 }
 
-test("a stop while the unit's file is read ends that unit instead of playing it", async () => {
+test("the panel is sent the unit's stream URL at once, and a stop ends the unit as stopped and stops the panel's audio", async () => {
     const posted = [];
-    const output = new WebviewOutput(async (message) => {
-        posted.push(message.type);
-        return true;
-    });
-    const playing = output.play(audioFile(), 1);
-    output.stop();
-    assert.equal(await settled(playing), "stopped");
-    assert.ok(!posted.includes("play"), `posted: ${posted.join(", ")}`);
-});
-
-test("pausing while a unit loads sends it to the webview paused, until resume is requested", async () => {
-    const posted = [];
-    let playingMessage;
-    const sent = new Promise((resolve) => (playingMessage = resolve));
     const output = new WebviewOutput(async (message) => {
         posted.push(message);
-        if (message.type === "play") {
-            playingMessage(message);
-        }
         return true;
     });
-    const playing = output.play(audioFile(), 1);
+    const playing = output.play(URL_OF_UNIT, 1.5);
+    assert.deepEqual(
+        posted.map((m) => [
+            m.type,
+            m.url,
+            m.speed,
+        ]),
+        [
+            [
+                "stopAudio",
+                undefined,
+                undefined,
+            ],
+            [
+                "play",
+                URL_OF_UNIT,
+                1.5,
+            ],
+        ],
+    );
+    output.stop();
+    assert.equal(await settled(playing), "stopped");
+    assert.equal(posted.at(-1).type, "stopAudio");
+});
+
+test("pause and resume during a unit reach the panel in order, and the unit ends when the panel says so", async () => {
+    const posted = [];
+    const output = new WebviewOutput(async (message) => {
+        posted.push(message);
+        return true;
+    });
+    const playing = output.play(URL_OF_UNIT, 1);
+    const message = posted.find((m) => m.type === "play");
     output.pause();
-    const message = await sent;
-    assert.equal(message.paused, true, "loading must not implicitly resume playback");
     output.resume();
-    assert.equal(posted.at(-1).type, "resumeAudio");
+    assert.deepEqual(
+        posted.slice(-2).map((m) => m.type),
+        [
+            "pauseAudio",
+            "resumeAudio",
+        ],
+    );
+    assert.equal(await settled(playing), "pending", "a paused and resumed unit is still playing");
     output.settle(message.token);
     assert.equal(await playing, "ended");
 });
 
-test("resume while a unit is still loading does not replay the previous audio", async () => {
-    const posted = [];
-    let playingMessage;
-    const sent = new Promise((resolve) => (playingMessage = resolve));
-    const output = new WebviewOutput(async (message) => {
-        posted.push(message);
-        if (message.type === "play") {
-            playingMessage(message);
-        }
-        return true;
-    });
-    const playing = output.play(audioFile(), 1);
-    output.pause();
-    output.resume();
-    assert.ok(!posted.some((message) => message.type === "resumeAudio"), "there is no current audio to resume before the file is loaded");
-    const message = await sent;
-    assert.equal(message.paused, false);
-    output.settle(message.token);
-    await playing;
-});
-
-test("the panel loads paused audio without playing it until the host sends resume", () => {
+/** Runs the panel script with fake DOM and audio; returns its message handler and what it did. */
+function panel({ playResult = () => Promise.resolve() } = {}) {
     const elements = new Map();
-    const element = () => ({ addEventListener() {} });
+    const element = () => ({ addEventListener() {}, options: [], setAttribute() {}, dataset: {} });
+    const sent = [];
+    const audio = { playCalls: 0, src: undefined };
     let receive;
-    let playCalls = 0;
     runInNewContext(readFileSync(join(__dirname, "../media/reader.js"), "utf8"), {
-        acquireVsCodeApi: () => ({ postMessage() {} }),
+        acquireVsCodeApi: () => ({ postMessage: (message) => sent.push(message) }),
         document: {
             getElementById: (id) => {
                 if (!elements.has(id)) {
@@ -99,16 +95,44 @@ test("the panel loads paused audio without playing it until the host sends resum
         },
         Audio: class {
             addEventListener() {}
+            set src(value) {
+                audio.src = value;
+            }
             play() {
-                playCalls++;
-                return Promise.resolve();
+                audio.playCalls++;
+                return playResult();
+            }
+            pause() {}
+            removeAttribute() {}
+            load() {}
+            getAttribute() {
+                return audio.src;
             }
         },
-        URL: { createObjectURL: () => "blob:probe", revokeObjectURL() {} },
-        Blob,
     });
-    receive({ data: { type: "play", token: 1, data: new Uint8Array([1]), paused: true } });
-    assert.equal(playCalls, 0, "preparing paused audio must not start sound");
-    receive({ data: { type: "resumeAudio" } });
-    assert.equal(playCalls, 1, "only an explicit resume starts sound");
+    return { receive: (data) => receive({ data }), sent, audio };
+}
+
+test("the panel plays the stream URL it is given, and paused audio waits for resume", () => {
+    const { receive, audio } = panel();
+    receive({ type: "play", token: 1, url: URL_OF_UNIT, paused: true });
+    assert.equal(audio.src, URL_OF_UNIT);
+    assert.equal(audio.playCalls, 0, "preparing paused audio must not start sound");
+    receive({ type: "resumeAudio" });
+    assert.equal(audio.playCalls, 1, "only an explicit resume starts sound");
+});
+
+test("a play() interrupted by a pause is not reported as a playback error, a real failure is", async () => {
+    const abort = Object.assign(new Error("The play() request was interrupted by a call to pause()."), { name: "AbortError" });
+    const interrupted = panel({ playResult: () => Promise.reject(abort) });
+    interrupted.receive({ type: "play", token: 1, url: URL_OF_UNIT, paused: false });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(!interrupted.sent.some((m) => m.type === "playError"));
+    const broken = panel({ playResult: () => Promise.reject(new Error("no supported source")) });
+    broken.receive({ type: "play", token: 2, url: URL_OF_UNIT, paused: false });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(
+        broken.sent.filter((m) => m.type === "playError").map((m) => m.token),
+        [2],
+    );
 });

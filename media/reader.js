@@ -1,6 +1,7 @@
 // The reading panel is a view: it shows the document and which unit plays, and sends the reader's
 // commands to the extension, which runs playback. When ffplay is not available, the extension also
-// asks this panel to play each unit's audio and waits for its `ended` message.
+// asks this panel to play each unit's audio from its local audio server (while the audio still streams)
+// and waits for its `ended` message.
 (function () {
     const vscode = acquireVsCodeApi();
     /** How much the − and + buttons and keys change the speed; the slider's range and step come from the extension. */
@@ -17,14 +18,17 @@
     const modelSelect = document.getElementById("model");
     const spendLabel = document.getElementById("spend");
     const statusLabel = document.getElementById("status");
+    const styleField = document.getElementById("style");
     const audio = new Audio();
+    audio.preservesPitch = true;
 
     let speed = 1.5;
     let units = [];
     let currentId;
     let state = "stopped";
     let audioToken = 0;
-    let audioUrl;
+    let savedStyle = "";
+    let defaultStyle = "";
 
     const post = (message) => vscode.postMessage(message);
     const indexOf = (id) => units.findIndex((u) => u.id === id);
@@ -153,9 +157,25 @@
     languageSelect.addEventListener("change", () => post({ type: "choose", language: languageSelect.value, voice: "" }));
     voiceSelect.addEventListener("change", () => post({ type: "choose", language: languageSelect.value, voice: voiceSelect.value }));
     modelSelect.addEventListener("change", () => post({ type: "model", value: modelSelect.value }));
+    function showStyle(style) {
+        savedStyle = style;
+        styleField.value = style;
+    }
+    document.getElementById("saveStyle").addEventListener("click", () => post({ type: "style", value: styleField.value }));
+    document.getElementById("resetStyle").addEventListener("click", () => {
+        styleField.value = defaultStyle;
+        post({ type: "style" });
+    });
+    // Escape abandons an unsaved edit; the keys below never reach the reader while the field has focus.
+    styleField.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") {
+            styleField.value = savedStyle;
+            styleField.blur();
+        }
+    });
 
     document.addEventListener("keydown", (event) => {
-        if (event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement) {
+        if (event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
             return;
         }
         const i = indexOf(currentId);
@@ -177,16 +197,30 @@
 
     // Audio element output: used only when the extension sends `play`.
     audio.addEventListener("ended", () => post({ type: "ended", token: audioToken }));
-    function playAudio(token, data, paused) {
-        if (audioUrl) {
-            URL.revokeObjectURL(audioUrl);
+    // A stream that fails while it plays cuts the connection, which ends here rather than in a rejected play().
+    audio.addEventListener("error", () => {
+        if (audioToken && audio.getAttribute("src")) {
+            post({ type: "playError", token: audioToken, message: audio.error?.message || "the audio stream failed" });
         }
+    });
+    /** Reports a failed play(); one interrupted by a pause or a new source (AbortError) is not a failure. */
+    function playFailed(token, error) {
+        if (error.name !== "AbortError") {
+            post({ type: "playError", token, message: error.message });
+        }
+    }
+    /** Drops the current source, which also closes a stream still arriving from the extension. */
+    function releaseAudio() {
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
+    }
+    function playAudio(token, url, paused) {
         audioToken = token;
-        audioUrl = URL.createObjectURL(new Blob([data], { type: "audio/mpeg" }));
-        audio.src = audioUrl;
+        audio.src = url;
         setRate();
         if (!paused) {
-            audio.play().catch((error) => post({ type: "playError", token, message: error.message }));
+            audio.play().catch((error) => playFailed(token, error));
         }
     }
 
@@ -224,6 +258,11 @@
                     data.model,
                 );
                 showSpend(data.spend);
+                defaultStyle = data.defaultStyle;
+                showStyle(data.style);
+                break;
+            case "style":
+                showStyle(data.style);
                 break;
             case "voices":
                 fillSelect(
@@ -252,17 +291,17 @@
                 showSpend(data.spend);
                 break;
             case "play":
-                playAudio(data.token, data.data, data.paused);
+                playAudio(data.token, data.url, data.paused);
                 break;
             case "pauseAudio":
                 audio.pause();
                 break;
             case "resumeAudio":
-                audio.play().catch((error) => post({ type: "playError", token: audioToken, message: error.message }));
+                audio.play().catch((error) => playFailed(audioToken, error));
                 break;
             case "stopAudio":
                 audioToken = 0;
-                audio.pause();
+                releaseAudio();
                 break;
         }
     });

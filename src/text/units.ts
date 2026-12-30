@@ -3,8 +3,14 @@ import MarkdownIt from "markdown-it";
 
 type Token = ReturnType<MarkdownIt["parse"]>[number];
 
-/** What a unit is in the document; it sets the pause after it. */
-export type UnitKind = "heading" | "sentence" | "row";
+/** What a unit is in the document; it sets the pause after it. A block is a paragraph or list item, or part of a long one. */
+export type UnitKind = "heading" | "block" | "row";
+
+/**
+ * The longest block sent as one request, in spoken characters: a longer paragraph is split between sentences.
+ * Long enough for a whole paragraph of a spec, so the engine reads it with the whole thought in view (spec 0003).
+ */
+export const MAX_BLOCK_CHARS = 1000;
 
 /** One clickable, separately synthesized piece of the document. */
 export interface Unit {
@@ -12,8 +18,6 @@ export interface Unit {
     kind: UnitKind;
     /** Zero-based source line where the unit starts. */
     line: number;
-    /** Heading count before the unit, so context stays within a section. */
-    section: number;
     /** Position in the document's unit list. */
     index: number;
     /** What the TTS engine is asked to say. */
@@ -49,8 +53,11 @@ const ABBREVIATIONS = new Set([
     "pag",
 ]);
 
-/** Renders Markdown to HTML and splits it into speech units: headings, sentences and table rows. Code blocks are shown, not read. */
-export function renderDocument(source: string, language: string): RenderedDocument {
+/**
+ * Renders Markdown to HTML and splits it into speech units: headings, table rows and blocks (paragraphs and list
+ * items, split between sentences above `maxBlockChars` spoken characters). Code blocks are shown, not read.
+ */
+export function renderDocument(source: string, language: string, maxBlockChars = MAX_BLOCK_CHARS): RenderedDocument {
     const md = new MarkdownIt({ html: false, linkify: false });
     // Capture source lines before code spans normalize newlines and link destinations disappear.
     md.inline.State = class extends md.inline.State {
@@ -77,7 +84,6 @@ export function renderDocument(source: string, language: string): RenderedDocume
     const tokens = md.parse(blankFrontmatter(source), env);
     const units: Unit[] = [];
     const seen = new Map<string, number>();
-    let section = 0;
 
     const addUnit = (kind: UnitKind, line: number, sourceText: string, spoken: string): string | undefined => {
         if (!spoken.trim()) {
@@ -87,14 +93,13 @@ export function renderDocument(source: string, language: string): RenderedDocume
         const n = seen.get(base) ?? 0;
         seen.set(base, n + 1);
         const id = `${base}-${n}`;
-        units.push({ id, kind, line, section, spoken, index: units.length });
+        units.push({ id, kind, line, spoken, index: units.length });
         return id;
     };
 
     for (let i = 0; i < tokens.length; i++) {
         const token = tokens[i]!;
         if (token.type === "heading_open") {
-            section++;
             const inline = tokens[i + 1];
             if (inline?.type === "inline") {
                 const id = addUnit("heading", token.map?.[0] ?? 0, inline.content, spokenTokens(inline.children ?? [], language));
@@ -130,16 +135,21 @@ export function renderDocument(source: string, language: string): RenderedDocume
             const text = children.map(inlineText).join("");
             // Code is an indivisible token: punctuation inside it must not create sentence boundaries.
             const masked = children.map((child) => (child.type === "code_inline" ? "x".repeat(child.content.length) : inlineText(child))).join("");
-            const sentences = splitSentences(masked, language);
-            if (sentences.length) {
+            const sentences = splitSentences(masked, language).map(({ text: sentence, offset }) => ({
+                start: offset,
+                end: offset + sentence.length,
+                chars: spokenTokens(sliceInline(children, offset, offset + sentence.length), language).length,
+            }));
+            const groups = groupSentences(sentences, maxBlockChars);
+            if (groups.length) {
                 let end = 0;
-                const spans = sentences.map(({ text: sentence, offset }) => {
-                    const before = md.renderer.renderInline(sliceInline(children, end, offset), md.options, env);
-                    end = offset + sentence.length;
-                    const fragment = sliceInline(children, offset, end);
+                const spans = groups.map(({ start, end: groupEnd }) => {
+                    const before = md.renderer.renderInline(sliceInline(children, end, start), md.options, env);
+                    end = groupEnd;
+                    const fragment = sliceInline(children, start, end);
                     const html = md.renderer.renderInline(fragment, md.options, env);
                     const line = (token.map?.[0] ?? 0) + (fragment.find((child) => inlineText(child).length > 0)?.map?.[0] ?? 0);
-                    const id = addUnit("sentence", line, html, spokenTokens(fragment, language));
+                    const id = addUnit("block", line, html, spokenTokens(fragment, language));
                     return before + (id ? `<span class="u" data-u="${id}">${html}</span>` : html);
                 });
                 replaceChildren(token, spans.join("") + md.renderer.renderInline(sliceInline(children, end, text.length), md.options, env));
@@ -150,23 +160,20 @@ export function renderDocument(source: string, language: string): RenderedDocume
     return { html: md.renderer.render(tokens, md.options, env), units };
 }
 
-/** Inworld accepts at most 5 previous requests, 2,000 characters in all, as synthesis context. */
-const CONTEXT_MAX_UNITS = 5;
-const CONTEXT_MAX_CHARS = 2000;
-
-/** The spoken text of the units just before `unit` in the same section, oldest first, within Inworld's limits. */
-export function contextFor(units: Unit[], unit: Unit): string[] {
-    const result: string[] = [];
-    let total = 0;
-    for (let i = unit.index - 1; i >= 0 && result.length < CONTEXT_MAX_UNITS; i--) {
-        const previous = units[i]!;
-        if (previous.section !== unit.section || total + previous.spoken.length > CONTEXT_MAX_CHARS) {
-            break;
+/** Consecutive sentences joined while their spoken text fits in `max` characters; a longer sentence stands alone. */
+function groupSentences(sentences: { start: number; end: number; chars: number }[], max: number): { start: number; end: number }[] {
+    const groups: { start: number; end: number; chars: number }[] = [];
+    for (const sentence of sentences) {
+        const last = groups.at(-1);
+        // +1 for the space that joins two sentences in the spoken text.
+        if (last && last.chars + 1 + sentence.chars <= max) {
+            last.end = sentence.end;
+            last.chars += 1 + sentence.chars;
+        } else {
+            groups.push({ ...sentence });
         }
-        result.unshift(previous.spoken);
-        total += previous.spoken.length;
     }
-    return result;
+    return groups;
 }
 
 /** Replaces YAML frontmatter with empty lines, so it is neither shown nor read and line numbers stay right. */
